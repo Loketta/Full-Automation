@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "briefId": "1111111111111111111111111111111111111111111111111111111111111111",
+  "sourceSnapshot": "2222222222222222222222222222222222222222222222222222222222222222",
+  "metadataType": "compilation",
+  "source": { "projectId": "synthetic-project", "mixId": "synthetic-mix", "durationSeconds": 3640, "durationLabel": "1 Hour", "provenanceStatus": "verified" },
+  "project": { "name": "Signal Drift", "theme": "Instrumental industrial ambient for long night shifts.", "genres": ["industrial ambient"], "moods": ["tense", "restrained"] },
+  "thematicOpening": "Music for the hours after midnight.",
+  "intendedTracks": [
+    { "title": "Signal Drift", "direction": "A restrained opening pulse.", "prompt": "Instrumental industrial ambient with a slow pulse and distant metallic accents. No vocals." },
+    { "title": "Blind Relay", "direction": "Build tension without speeding up.", "prompt": "Instrumental industrial ambient with recurring low tones and restrained rhythm. No vocals." },
+    { "title": "Grey Current", "direction": "Let the final section settle.", "prompt": "Instrumental industrial ambient with fading textures and a subdued rhythm. No vocals." }
+  ],
+  "creativeEvidence": "Saved planning fields describe intended music. No independent audio analysis was performed.",
+  "channelStyle": {
+    "titleTemplate": "{project} | {duration} {genre} Mix",
+    "durationTerminology": ["1 Hour"],
+    "branding": { "footer": "Return to the Blackwall." },
+    "mandatoryTags": ["Beyond the Blackwall"],
+    "mandatoryHashtags": ["#BeyondTheBlackwall"],
+    "optionalTags": ["industrial ambient"],
+    "optionalHashtags": ["#IndustrialAmbient"],
+    "relevantGenreProfiles": [{ "genre": "Industrial Ambient", "keywords": ["industrial ambient"], "tags": ["industrial ambient"], "hashtags": ["#IndustrialAmbient"] }]
+  },
+  "genreAnalysis": { "primaryGenres": [{ "genre": "Industrial Ambient", "evidence": [{ "source": "project theme", "term": "industrial ambient" }] }], "secondaryInfluences": [], "omittedFields": [] },
+  "limits": { "titleCharacters": 100, "finalDescriptionCharacters": 5000, "finalTagCharacters": 500, "finalHashtagCount": 5, "responseBytes": 65536 },
+  "instructions": [
+    "Return JSON matching responseSchema. Copy identifiers and metadata type unchanged.",
+    "Write listener-facing text and relevant discovery terms using the saved project context. Avoid unsupported factual and SEO claims.",
+    "The studio supplies chapters, tracklist, thematic opening, production credits, branding and upload settings."
+  ],
+  "responseSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["schemaVersion", "briefId", "sourceSnapshot", "metadataType", "title", "description", "tags", "hashtags"],
+    "properties": {
+      "schemaVersion": { "const": 1 },
+      "briefId": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+      "sourceSnapshot": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+      "metadataType": { "enum": ["compilation", "individual"] },
+      "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+      "description": { "type": "string", "minLength": 1, "maxLength": 5000 },
+      "listeningRecommendations": { "type": "array", "maxItems": 5, "items": { "type": "string", "minLength": 1, "maxLength": 240 } },
+      "tags": { "type": "array", "maxItems": 100, "items": { "type": "string", "minLength": 1 } },
+      "hashtags": { "type": "array", "maxItems": 5, "items": { "type": "string", "pattern": "^#[\\p{L}\\p{N}_]+$" } }
+    }
+  }
+}

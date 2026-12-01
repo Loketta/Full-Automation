@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { CREATIVE_INSTRUCTIONS, CREATIVE_LIMITS, CREATIVE_RESPONSE_MAX_BYTES, RESPONSE_SCHEMA, creativeHashtagList, creativeTagList, parseCreativeResponse, uniqueCreativeTerms, validateCreativeDuration, validateCreativeProse, validateCreativeTagBudget } from "./creative-metadata.js";
 import { buildChannelAnalysisExport, validateChannelAnalysisDocument, validateChannelAnalysisProposal } from "./youtube-style-profile.js";
 import { buildMetadataCopy, classifyGenres, COMPILATION_TEMPLATE_VARIABLES, DESCRIPTION_TEMPLATE_VARIABLES, groundedScene, profileHashtags, profileKeywords, relevantUses, renderOptionalTemplate, renderTemplate, thematicOpening, TRACK_TEMPLATE_VARIABLES, validateTemplate } from "./youtube-metadata-engine.js";
 
@@ -37,7 +39,7 @@ export class YouTubeMetadataService {
     const proposed = proposal.proposedProfile; const current = data.profile ?? {};
     const profile = validateProfile({ ...current, titleTemplate: proposed.compilationTitleTemplate, compilationTitleTemplate: proposed.compilationTitleTemplate, individualTrackTitleTemplate: proposed.individualTrackTitleTemplate, introduction: proposed.universalBranding.introduction, footer: proposed.universalBranding.footer, reusableText: proposed.universalBranding.callsToAction.join("\n"), links: proposed.universalBranding.recurringLinks, genreVocabulary: proposed.genreProfiles.flatMap((item) => item.keywords), tags: proposed.universalTags, hashtags: proposed.universalHashtags, genreProfiles: proposed.genreProfiles });
     const evidenceIds = [...new Set(proposal.report.observedConventions.flatMap((item) => item.sourceVideoIds))];
-    await this.store.update((next) => { next.profile = { ...profile, informedByVideoIds: evidenceIds, findings: proposal.report.observedConventions.map((item) => `${item.category}: ${item.pattern}`), analysisReport: proposal.report, analysisProposalId: proposal.id, userEdited: true, updatedAt: this.now().toISOString() }; next.analysisProposal = undefined; if (proposal.origin === "bundled") next.bundledAnalysisApprovals = [...new Set([...(next.bundledAnalysisApprovals ?? []), proposal.datasetFingerprint])]; });
+    await this.store.update((next) => { next.profile = { ...profile, ...pickCreativeFields(next.profile ?? {}, ["mandatoryTags", "mandatoryHashtags"]), informedByVideoIds: evidenceIds, findings: proposal.report.observedConventions.map((item) => `${item.category}: ${item.pattern}`), analysisReport: proposal.report, analysisProposalId: proposal.id, userEdited: true, updatedAt: this.now().toISOString() }; next.analysisProposal = undefined; if (proposal.origin === "bundled") next.bundledAnalysisApprovals = [...new Set([...(next.bundledAnalysisApprovals ?? []), proposal.datasetFingerprint])]; });
     if (proposal.origin === "bundled") this.bundledAnalysisStatus = { ...this.bundledAnalysisStatus, applied: true, message: "The bundled channel analysis has been approved and applied." };
     return this.state().profile;
   }
@@ -86,10 +88,19 @@ export class YouTubeMetadataService {
   }
 
   async saveProfile(input) {
-    const profile = validateProfile(input); await this.store.update((data) => { data.profile = { ...profile, informedByVideoIds: data.profile?.informedByVideoIds ?? [], findings: data.profile?.findings ?? [], userEdited: true, updatedAt: this.now().toISOString() }; }); return this.state().profile;
+    const profile = validateProfile(input);
+    const terms = (value) => typeof value === "string" ? value.split(",").map((item) => item.trim()).filter(Boolean) : value;
+    await this.store.update((data) => {
+      const mandatoryTags = uniqueCreativeTerms(creativeTagList(terms(input.mandatoryTags ?? data.profile?.mandatoryTags ?? [])));
+      const mandatoryHashtags = uniqueCreativeTerms(creativeHashtagList(terms(input.mandatoryHashtags ?? data.profile?.mandatoryHashtags ?? [])));
+      validateCreativeTagBudget(mandatoryTags);
+      data.profile = { ...profile, mandatoryTags, mandatoryHashtags, informedByVideoIds: data.profile?.informedByVideoIds ?? [],
+        findings: data.profile?.findings ?? [], userEdited: true, updatedAt: this.now().toISOString() };
+    });
+    return this.state().profile;
   }
 
-  async generate({ projectId, mixId, sourceFilename }) {
+  async generate({ projectId, mixId, sourceFilename }, { creativeContext = false } = {}) {
     const profile = this.store.get().profile; if (!profile) throw new MetadataValidationError("Import or create a channel style profile first.");
     const project = this.projects.get(projectId); const mix = this.mixStore.get(mixId); const source = await this.uploadService.describeSource(sourceFilename);
     const provenance = this.compilationVideoService?.getExportProvenance(sourceFilename);
@@ -99,11 +110,18 @@ export class YouTubeMetadataService {
       if (!provenance.outputFingerprint) chapterWarning = "The MP4 provenance record has no source fingerprint. Metadata was generated without chapters.";
       else if (provenance.outputFingerprint !== source.fingerprint) throw new MetadataConflictError("The compilation MP4 fingerprint conflicts with its saved provenance. Metadata was not generated.");
       if (provenance.mixId && provenance.mixId !== mixId) throw new MetadataConflictError("The selected compilation MP4 was rendered from a different audio mix. Select its recorded source mix.");
-      if (provenance.mixId && provenance.mixExportSnapshot && Array.isArray(provenance.timeline)) {
+      if ((!creativeContext || provenance.outputFingerprint) && provenance.mixId && provenance.mixExportSnapshot && Array.isArray(provenance.timeline)) {
         const mixExport = (mix.exports ?? []).find((item) => item.snapshot === provenance.mixExportSnapshot && item.filename === provenance.masterFilename);
         if (!mixExport?.timeline || JSON.stringify(mixExport.timeline) !== JSON.stringify(provenance.timeline)) throw new MetadataConflictError("The compilation provenance conflicts with the retained WAV mix export timeline.");
         authoritativeTimeline = validateCompletedTimeline(provenance.timeline, source.duration, provenance.duration);
       } else chapterWarning ||= provenance.provenanceDiagnostic || "The MP4 provenance is incomplete. Metadata was generated without chapters; no timestamps were guessed.";
+    }
+    if (creativeContext && authoritativeTimeline && this.compilationVideoService?.diagnoseMasterProvenance) {
+      const master = this.compilationVideoService.diagnoseMasterProvenance(provenance.masterFilename);
+      if (!master.verified) {
+        authoritativeTimeline = undefined;
+        chapterWarning = master.message;
+      }
     }
     const projectTracks = new Map(project.tracks.filter((track) => track.libraryTrackId).map((track) => [track.libraryTrackId, track]));
     const evidenceTrackIds = authoritativeTimeline?.map((item) => item.trackId) ?? mix.trackIds ?? []; const tracks = (authoritativeTimeline ?? []).map((track) => ({ id: track.trackId, title: track.title, duration: track.duration, startSeconds: track.startSeconds, projectTrack: projectTracks.get(track.trackId) }));
@@ -122,8 +140,19 @@ export class YouTubeMetadataService {
     }
     const timeline = tracks.map((track) => ({ trackId: track.id, title: track.projectTrack.title, startSeconds: track.startSeconds }));
     const theme = project.theme?.trim(); if (!theme) throw new MetadataValidationError("The selected project has no theme information.");
-    const classification = classifyGenres(project, profile.genreProfiles); const selectedGenres = classification.primary; const selectedGenreNames = selectedGenres.map((item) => item.profile.genre); const scene = groundedScene(project); const copy = buildMetadataCopy({ project, classification, durationLabel: describeDuration(source.duration) }); const genre = copy.genre;
+    const creativeTracks = creativeContext ? evidenceTrackIds.map((id) => projectTracks.get(id)).filter(Boolean) : undefined;
+    const classificationProject = creativeContext ? { ...project, tracks: creativeTracks } : project;
+    const classification = classifyGenres(classificationProject, profile.genreProfiles); const selectedGenres = classification.primary; const selectedGenreNames = selectedGenres.map((item) => item.profile.genre); const scene = groundedScene(classificationProject); const copy = buildMetadataCopy({ project: classificationProject, classification, durationLabel: describeDuration(source.duration) }); const genre = copy.genre;
     const variables = { project: project.name, duration: describeDuration(source.duration), genre, mood_or_scene: scene };
+    if (creativeContext) {
+      const inputSnapshot = metadataSnapshot({ project, mix, source, provenance, linkageDiagnostics, reviewEvidence, timeline, profile });
+      return buildCreativeContext({
+        kind: "compilation", projectId, mixId, source, project, profile, variables, copy, classification, inputSnapshot,
+        tracks: creativeTracks,
+        opening: requireThematicOpening(project), chapters: timeline.length ? formatChapters(timeline) : "", timeline,
+        provenanceStatus: timeline.length ? "verified" : "incomplete", linkageDiagnostics, warnings: [chapterWarning].filter(Boolean),
+      });
+    }
     const title = renderTemplate(profile.compilationTitleTemplate || profile.titleTemplate || "{project} — {duration} Mix", variables, COMPILATION_TEMPLATE_VARIABLES, "Compilation title template");
     if (title.length > 100) throw new MetadataValidationError(`Generated title is ${title.length} characters; YouTube allows 100. Shorten the project name or compilation template.`);
     const chapters = timeline.length ? formatChapters(timeline) : ""; const opening = requireThematicOpening(project); const renderedIntroduction = profile.introduction ? renderOptionalTemplate(profile.introduction, variables, DESCRIPTION_TEMPLATE_VARIABLES, "Introduction template") : { text: "", warning: "" }; assertDistinctIntroduction(opening.text, renderedIntroduction.text);
@@ -203,19 +232,191 @@ export class YouTubeMetadataService {
     await this.projects.repairLegacyLinks(plan.projectId, plan.repairs, plan.project); return { repaired: plan.repairs };
   }
 
-  async generateIndividual({ projectId, trackId }) {
+  async generateIndividual({ projectId, trackId }, { creativeContext = false } = {}) {
     const profile = this.store.get().profile; if (!profile) throw new MetadataValidationError("Import or create a channel style profile first."); const { project, track } = this.projects.getTrack(projectId, trackId);
     if (!track.libraryTrackId) throw new MetadataValidationError("This planned track does not have a generated recording."); const source = this.library.get(track.libraryTrackId); const classification = classifyGenres(project, profile.genreProfiles, track); const selectedGenres = classification.primary; const scene = groundedScene(project, track); const copy = buildMetadataCopy({ project, track, classification }); const genre = copy.genre;
-    const variables = { project: project.name, track: track.title, genre, mood_or_scene: scene }; const title = renderTemplate(profile.individualTrackTitleTemplate || "{track} // {genre}", variables, TRACK_TEMPLATE_VARIABLES, "Individual-track title template"); if (title.length > 100) throw new MetadataValidationError(`Generated title is ${title.length} characters; YouTube allows 100. Shorten the track title or individual-track template.`);
+    const variables = { project: project.name, track: track.title, genre, mood_or_scene: scene };
+    if (creativeContext) {
+      const fingerprint = await fingerprintRecording(this.library.outputDirectory, source.filename);
+      const boundSource = { ...source, fingerprint };
+      return buildCreativeContext({
+        kind: "individual", projectId, trackId, source: boundSource, project, profile, variables, copy, classification,
+        inputSnapshot: metadataSnapshot({ project, track, source: boundSource, classification, profile }),
+        tracks: [track], opening: requireThematicOpening(project, track), chapters: "", timeline: [], warnings: [],
+      });
+    }
+    const title = renderTemplate(profile.individualTrackTitleTemplate || "{track} // {genre}", variables, TRACK_TEMPLATE_VARIABLES, "Individual-track title template"); if (title.length > 100) throw new MetadataValidationError(`Generated title is ${title.length} characters; YouTube allows 100. Shorten the track title or individual-track template.`);
     const opening = requireThematicOpening(project, track); const renderedIntroduction = profile.introduction ? renderOptionalTemplate(profile.introduction, variables, DESCRIPTION_TEMPLATE_VARIABLES, "Introduction template") : { text: "", warning: "" }; assertDistinctIntroduction(opening.text, renderedIntroduction.text); const uses = relevantUses(project, track); const hashtags = mergeApprovedTerms(profile.hashtags, profileHashtags(selectedGenres)).slice(0, 5); const sections = [opening.text, copy.identity, renderedIntroduction.text, uses.length ? `Suitable for ${naturalList(uses)}.` : "", profile.aiProductionCredit, profile.reusableText, profile.links.join("\n"), profile.footer, hashtags.join(" ")].map((value) => String(value ?? "").trim()).filter((value, index, values) => Boolean(value) && values.findIndex((item) => item.toLowerCase() === value.toLowerCase()) === index); const description = sections.join("\n\n"); if (description.length > 5000) throw new MetadataValidationError("Generated description exceeds YouTube's 5,000-character limit. Shorten the saved profile text."); const tags = mergeApprovedTerms(profile.tags, profileKeywords([...selectedGenres, ...classification.influences.slice(0, 1)])); while (tags.join(",").length > 500) tags.pop(); const inputSnapshot = metadataSnapshot({ project, track, source, classification, profile });
     return { kind: "individual", projectId, trackId, source, title, description, tags, hashtags, thematicOpening: opening, aiProductionCredit: profile.aiProductionCredit, chapters: "", timeline: [], genreAnalysis: { primaryGenres: copy.primaryGenres, secondaryInfluences: copy.secondaryInfluences, omittedFields: [...copy.omittedFields, ...(!uses.length ? ["listening uses (insufficient support)"] : [])] }, selectedGenreProfiles: selectedGenres.map((item) => item.profile.genre), warnings: [renderedIntroduction.warning, selectedGenres.length ? "" : "No reviewed genre profile matched this track; neutral instrumental wording was used."].filter(Boolean), channelId: BEYOND_BLACKWALL_CHANNEL_ID, inputSnapshot };
   }
 
+  #creativeContext(input) {
+    if (input.kind === "individual") return this.generateIndividual(input, { creativeContext: true });
+    if (input.kind === "compilation") return this.generate(input, { creativeContext: true });
+    throw new MetadataValidationError("Choose a valid metadata type.");
+  }
+
+  async exportCreativeBrief(input) {
+    const context = await this.#creativeContext(input);
+    const { metadata, project, profile, tracks, relevantGenres, mandatoryTags, mandatoryHashtags, durationLabel } = context;
+    const brief = {
+      schemaVersion: 1, briefId: context.briefId, sourceSnapshot: metadata.inputSnapshot, metadataType: metadata.kind,
+      source: { projectId: metadata.projectId, trackId: metadata.trackId, mixId: metadata.mixId,
+        durationSeconds: metadata.source.duration, durationLabel, provenanceStatus: metadata.provenanceStatus },
+      project: pickCreativeFields(project, ["name", "theme", "genres", "moods", "arrangementNotes"]),
+      thematicOpening: metadata.thematicOpening.text,
+      intendedTracks: tracks.map((track) => pickCreativeFields(track, ["title", "direction", "prompt", "energy", "tempo", "musicalKey", "arrangementNotes"])),
+      creativeEvidence: "Prompts and saved planning fields describe intended music. No independent audio analysis was performed.",
+      channelStyle: {
+        titleTemplate: metadata.kind === "compilation" ? profile.compilationTitleTemplate || profile.titleTemplate : profile.individualTrackTitleTemplate,
+        durationTerminology: profile.durationTerminology ?? [],
+        branding: { introduction: profile.introduction, footer: profile.footer, reusableText: profile.reusableText },
+        mandatoryTags, mandatoryHashtags, optionalTags: profile.tags ?? [], optionalHashtags: profile.hashtags ?? [],
+        relevantGenreProfiles: relevantGenres.map((item) => pickCreativeFields(item, ["genre", "keywords", "tags", "hashtags"])),
+      },
+      genreAnalysis: metadata.genreAnalysis,
+      limits: { ...CREATIVE_LIMITS, responseBytes: CREATIVE_RESPONSE_MAX_BYTES },
+      instructions: CREATIVE_INSTRUCTIONS, responseSchema: RESPONSE_SCHEMA,
+    };
+    const stem = (metadata.kind === "individual" ? tracks[0].title : project.name).normalize("NFKD")
+      .toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80).replace(/^-|-$/g, "");
+    return { filename: `${stem || "music"}-creative-brief.json`, brief: redactCreativeBrief(brief) };
+  }
+
+  async importCreativeMetadata(input) {
+    const response = parseCreativeResponse(input.raw);
+    if (response.metadataType !== input.kind) throw new MetadataValidationError("The creative response metadata type does not match the selected mode.");
+    const context = await this.#creativeContext(input);
+    const { metadata, beforeProse, afterProse, mandatoryTags, mandatoryHashtags, durationLabel } = context;
+    if (response.sourceSnapshot !== metadata.inputSnapshot || response.briefId !== context.briefId) {
+      throw new MetadataConflictError("This response does not match the selected source or its saved information changed. Export a fresh brief for this selection.");
+    }
+    validateCreativeDuration(response.title, metadata.source.duration, durationLabel);
+    for (const prose of [response.description, ...response.listeningRecommendations]) {
+      validateCreativeProse(prose, [...beforeProse, ...afterProse]);
+    }
+    const tags = uniqueCreativeTerms([...mandatoryTags, ...response.tags]);
+    validateCreativeTagBudget(tags);
+    const hashtags = uniqueCreativeTerms([...mandatoryHashtags, ...response.hashtags]);
+    creativeHashtagList(hashtags);
+    const [prose, ...listening] = uniqueCreativeTerms([response.description, ...response.listeningRecommendations]);
+    const description = [
+      ...beforeProse, prose, ...listening, ...afterProse, hashtags.join(" "),
+    ].filter(Boolean).join("\n\n");
+    validateMetadataEdits({ title: response.title, description, tags });
+    return { ...metadata, title: response.title, description, tags, hashtags };
+  }
+
   async approve(input) {
-    const generated = input.kind === "individual" ? await this.generateIndividual(input) : await this.generate(input); if (generated.inputSnapshot !== input.inputSnapshot) throw new MetadataConflictError("The source, project, mix, timeline, or style profile changed. Generate and review metadata again.");
-    const metadata = validateMetadataEdits(input); if (!metadata.description.startsWith(`${generated.thematicOpening.text}\n\n`)) throw new MetadataValidationError("The approved description must begin with the reviewed thematic opening followed by a blank line."); if (!metadata.description.includes(generated.aiProductionCredit)) throw new MetadataValidationError("The approved description must retain the configured Google Lyria production credit."); const approval = { id: crypto.randomUUID(), kind: generated.kind, projectId: generated.projectId, trackId: generated.trackId, mixId: generated.mixId, sourceFilename: generated.source.filename, sourceFingerprint: generated.source.fingerprint, sourceTrackId: generated.source.id, inputSnapshot: generated.inputSnapshot, title: metadata.title, description: metadata.description, tags: metadata.tags, approvedAt: this.now().toISOString() };
+    const context = input.mode === "creative" ? await this.#creativeContext(input) : undefined;
+    const generated = context?.metadata ?? (input.kind === "individual" ? await this.generateIndividual(input) : await this.generate(input));
+    if (generated.inputSnapshot !== input.inputSnapshot) throw new MetadataConflictError("The source, project, mix, timeline, or style profile changed. Generate and review metadata again.");
+    const metadata = validateMetadataEdits(input);
+    if (!metadata.description.startsWith(`${generated.thematicOpening.text}\n\n`)) throw new MetadataValidationError("The approved description must begin with the reviewed thematic opening followed by a blank line.");
+    if (!metadata.description.includes(generated.aiProductionCredit)) throw new MetadataValidationError("The approved description must retain the configured Google Lyria production credit.");
+    if (context) validateCreativeApproval(context, metadata);
+    const approval = { id: crypto.randomUUID(), kind: generated.kind, mode: input.mode === "creative" ? "creative" : undefined, projectId: generated.projectId, trackId: generated.trackId, mixId: generated.mixId, sourceFilename: generated.source.filename, sourceFingerprint: generated.source.fingerprint, sourceTrackId: generated.source.id, inputSnapshot: generated.inputSnapshot, title: metadata.title, description: metadata.description, tags: metadata.tags, approvedAt: this.now().toISOString() };
     await this.store.update((data) => { data.approvals = data.approvals.filter((item) => !(item.projectId === approval.projectId && item.sourceFilename === approval.sourceFilename)); data.approvals.push(approval); }); return approval;
   }
+
+  async verifyCreativeApproval(id) {
+    const approval = this.store.get().approvals.find((item) => item.id === id && item.mode === "creative");
+    if (!approval) throw new MetadataConflictError("This creative approval is no longer current. Review and approve metadata again.");
+    const context = await this.#creativeContext(approval);
+    if (context.metadata.inputSnapshot !== approval.inputSnapshot ||
+        !this.store.get().approvals.some((item) => item.id === id)) {
+      throw new MetadataConflictError("The saved source or profile changed after approval. Review and approve metadata again.");
+    }
+    return { valid: true };
+  }
+}
+
+function buildCreativeContext({ kind, projectId, trackId, mixId, source, project, profile, variables, classification, copy,
+  inputSnapshot, tracks, opening, chapters, timeline, provenanceStatus, linkageDiagnostics, warnings }) {
+  const sourceSnapshot = metadataSnapshot({ mode: "creative-v1", kind, inputSnapshot });
+  const introduction = profile.introduction
+    ? renderOptionalTemplate(profile.introduction, variables, DESCRIPTION_TEMPLATE_VARIABLES, "Introduction template")
+    : {};
+  const beforeProse = [opening.text];
+  const afterProse = uniqueCreativeTerms([
+    chapters ? `Tracklist\n${chapters}` : "", profile.aiProductionCredit, introduction.text,
+    profile.reusableText, (profile.links ?? []).join("\n"), profile.footer,
+  ].filter((section) => section && section.trim().toLowerCase() !== opening.text.trim().toLowerCase()));
+  const durationLabel = kind === "compilation" ? variables.duration : undefined;
+  const mandatoryTags = uniqueCreativeTerms(creativeTagList(profile.mandatoryTags ?? []));
+  const mandatoryHashtags = uniqueCreativeTerms(creativeHashtagList(profile.mandatoryHashtags ?? []));
+  const metadata = {
+    mode: "creative", kind, projectId, trackId, mixId, source, inputSnapshot: sourceSnapshot, chapters, timeline, provenanceStatus,
+    linkageDiagnostics, thematicOpening: opening, aiProductionCredit: profile.aiProductionCredit, channelId: BEYOND_BLACKWALL_CHANNEL_ID,
+    genreAnalysis: { primaryGenres: copy.primaryGenres, secondaryInfluences: copy.secondaryInfluences, omittedFields: copy.omittedFields },
+    warnings: [...warnings, introduction.warning].filter(Boolean),
+  };
+  return { metadata, project, profile, tracks, durationLabel, beforeProse, afterProse, mandatoryTags, mandatoryHashtags,
+    relevantGenres: [...classification.primary, ...classification.influences].map((item) => item.profile),
+    briefId: metadataSnapshot({ creativeBriefVersion: 1, sourceSnapshot }),
+  };
+}
+
+function pickCreativeFields(value, fields) {
+  return Object.fromEntries(fields.filter((field) => value[field] !== undefined).map((field) => [field, value[field]]));
+}
+
+function redactCreativeBrief(brief) {
+  const redact = (value) => {
+    if (Array.isArray(value)) return value.map(redact);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, redact(field)]));
+    if (typeof value !== "string") return value;
+    return value
+      .replace(/(?:\b[A-Z]:[\\/]|\\\\)[^\r\n<>"|?*]+/gi, "[local path removed]")
+      .replace(/(^|[\s("'=])\/(?:[^\s/"')]+\/)+[^\s"')]+/g, "$1[local path removed]")
+      .replace(/\b(?:AIza[\w-]{30,}|GOCSPX-[\w-]+|ya29\.[\w.-]+|(?:Bearer\s+)[\w.-]+)\b/g, "[credential removed]");
+  };
+  return redact(brief);
+}
+
+async function fingerprintRecording(directory, filename) {
+  if (!directory || typeof filename !== "string" || /[/\\:]/.test(filename) || path.extname(filename).toLowerCase() !== ".mp3") {
+    throw new MetadataValidationError("The individual recording has an invalid local filename.");
+  }
+  try {
+    const root = await realpath(directory);
+    const file = await realpath(path.join(root, filename));
+    if (path.dirname(file) !== root) throw new Error("Unexpected file location");
+    const before = await stat(file);
+    if (!before.isFile() || !before.size) throw new Error("Invalid recording file");
+    const hash = crypto.createHash("sha256");
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    const after = await stat(file);
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== after.ino) throw new Error("Recording changed");
+    return hash.digest("hex");
+  } catch {
+    throw new MetadataValidationError("The individual MP3 is missing, unreadable, or changed during inspection.");
+  }
+}
+
+function validateCreativeApproval(context, edited) {
+  validateCreativeDuration(edited.title, context.metadata.source.duration, context.durationLabel);
+  const tags = creativeTagList(edited.tags);
+  validateCreativeTagBudget(tags);
+  const hasTerm = (values, term) => uniqueCreativeTerms([...values, term]).length === uniqueCreativeTerms(values).length;
+  if (uniqueCreativeTerms(tags).length !== tags.length || !context.mandatoryTags.every((tag) => hasTerm(tags, tag))) {
+    throw new MetadataValidationError("Remove duplicate tags and retain all mandatory channel tags.");
+  }
+  const description = edited.description.replace(/\r\n?/g, "\n");
+  const blocks = description.split("\n\n");
+  const lastBlock = blocks.at(-1);
+  const suffix = `\n\n${context.afterProse.join("\n\n")}`;
+  const hashtags = !description.endsWith(suffix) && lastBlock.startsWith("#") ? creativeHashtagList(lastBlock.split(/\s+/)) : [];
+  if (hashtags.length) blocks.pop();
+  if (uniqueCreativeTerms(hashtags).length !== hashtags.length || !context.mandatoryHashtags.every((tag) => hasTerm(hashtags, tag))) {
+    throw new MetadataValidationError("Remove duplicate hashtags and retain mandatory hashtags in the final paragraph.");
+  }
+  const body = blocks.join("\n\n");
+  const prefix = `${context.beforeProse.join("\n\n")}\n\n`;
+  if (!body.startsWith(prefix) || !body.endsWith(suffix) || body.length <= prefix.length + suffix.length) {
+    throw new MetadataValidationError("Retain the thematic opening, verified tracklist and approved credit and branding sections in their original order.");
+  }
+  validateCreativeProse(body.slice(prefix.length, -suffix.length), [...context.beforeProse, ...context.afterProse]);
 }
 
 export function analyseChannelStyle(videos) {
@@ -278,7 +479,7 @@ function normalizeVideo(item) { const snippet = item.snippet ?? {}; return { id:
 function publicImportedVideo(video) { return { id: video.id, title: video.title, thumbnailUrl: video.thumbnailUrl, publishedAt: video.publishedAt, duration: video.duration }; }
 function emptyData() { return { version: 1, channelId: BEYOND_BLACKWALL_CHANNEL_ID, imports: [], profile: undefined, approvals: [] }; }
 function validateProfile(value) { const text = (key, max = 5000, fallback = "") => { const result = String(value?.[key] ?? fallback).trim(); if (result.length > max) throw new MetadataValidationError(`${key} is too long.`); return result; }; const list = (key) => [...new Set((Array.isArray(value?.[key]) ? value[key] : String(value?.[key] ?? "").split(/[,\n]/)).map((item) => String(item).trim()).filter(Boolean))]; const titleTemplate = validateTemplate(text("titleTemplate", 200), COMPILATION_TEMPLATE_VARIABLES, "Legacy title template"); const compilationTitleTemplate = validateTemplate(text("compilationTitleTemplate", 200), COMPILATION_TEMPLATE_VARIABLES, "Compilation title template"); const individualTrackTitleTemplate = validateTemplate(text("individualTrackTitleTemplate", 200), TRACK_TEMPLATE_VARIABLES, "Individual-track title template"); const introduction = validateTemplate(text("introduction"), DESCRIPTION_TEMPLATE_VARIABLES, "Introduction template"); const aiProductionCredit = text("aiProductionCredit", 500, "Music generated with Google Lyria and curated for Beyond the Blackwall."); if (!aiProductionCredit) throw new MetadataValidationError("AI production credit is required."); return { titleTemplate, compilationTitleTemplate, individualTrackTitleTemplate, introduction, aiProductionCredit, footer: text("footer"), reusableText: text("reusableText"), thumbnailBranding: text("thumbnailBranding", 500), links: list("links"), genreVocabulary: list("genreVocabulary"), durationTerminology: list("durationTerminology"), tags: list("tags"), hashtags: list("hashtags"), genreProfiles: Array.isArray(value?.genreProfiles) ? structuredClone(value.genreProfiles) : [] }; }
-function mergeProfile(inferred, existing) { return existing ? { ...inferred, ...validateProfile(existing), informedByVideoIds: inferred.informedByVideoIds, findings: inferred.findings, userEdited: true } : inferred; }
+function mergeProfile(inferred, existing) { return existing ? { ...inferred, ...validateProfile(existing), ...pickCreativeFields(existing, ["mandatoryTags", "mandatoryHashtags"]), informedByVideoIds: inferred.informedByVideoIds, findings: inferred.findings, userEdited: true } : inferred; }
 function validateMetadataEdits(value) { const title = String(value.title ?? "").trim(); const description = String(value.description ?? "").trim(); const tags = (Array.isArray(value.tags) ? value.tags : String(value.tags ?? "").split(",")).map((tag) => String(tag).trim()).filter(Boolean); if (!title || title.length > 100) throw new MetadataValidationError("YouTube title must contain 1–100 characters."); if (description.length > 5000) throw new MetadataValidationError("YouTube description exceeds 5,000 characters."); if (tags.join(",").length > 500) throw new MetadataValidationError("YouTube tags exceed 500 characters."); return { title, description, tags }; }
 function metadataSnapshot(value) { return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 function naturalList(values) { return values.length < 2 ? values[0] ?? "" : `${values.slice(0, -1).join(", ")} and ${values.at(-1)}`; }

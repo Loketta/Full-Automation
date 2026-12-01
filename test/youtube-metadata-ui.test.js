@@ -28,7 +28,7 @@ test("render sync and local refresh preserve drafts and switch only through fres
   }
   function field(value = "") {
     return {
-      value, parentElement: {}, options: [],
+      value, parentElement: {}, options: [], classList: { toggle() {} },
       replaceChildren(...options) { this.options = options; this.value = options[0]?.value ?? ""; },
     };
   }
@@ -36,12 +36,14 @@ test("render sync and local refresh preserve drafts and switch only through fres
     { id: "new-project", name: "New", tracks: [] }];
   const mixes = [{ id: "old-mix", title: "Old" }, { id: "new-mix", title: "New" }];
   const calls = [];
+  let confirmReplacement = false;
+  let creativeMatches = false;
   let sources = [{ filename: "old.mp4", size: 10 }];
   const context = createContext({
-    Option, projects, mixes, uploadSourceRequestId: 0, appliedUploadSourceRequestId: 0,
+    Option, URLSearchParams, projects, mixes, uploadSourceRequestId: 0, appliedUploadSourceRequestId: 0,
     metadataSelectionRevision: 0, generatedYouTubeMetadata: undefined, pendingCompilationFilename: undefined,
     approvedYouTubeUploadPlan: {}, youtubeUploadPoll: undefined, clearInterval() {},
-    window: { confirm: () => true }, document: { createElement: () => ({}) },
+    window: { confirm: (message) => message === "Confirm local render" || confirmReplacement }, document: { createElement: () => ({}) },
     buildCompilationVideoConfirmation: () => "Confirm local render",
     approvedCompilationPlan: { master: { filename: "master.wav" }, asset: { filename: "asset.mp4" }, outputFilename: "new.mp4", snapshot: "plan" },
     compilationStatus: field(), compilationPlanDetails: { append() {} },
@@ -56,6 +58,11 @@ test("render sync and local refresh preserve drafts and switch only through fres
         return { video: { filename: "new.mp4", downloadUrl: "/compilation-videos/new.mp4" } };
       }
       if (url.endsWith("filename=new.mp4")) return { projectId: "new-project", mixId: "new-mix", message: "Verified" };
+      if (url.startsWith("/api/youtube/metadata/creative-import?")) {
+        if (!creativeMatches) throw new Error("Source snapshot changed.");
+        return { metadata: { mode: "creative", kind: "compilation", title: "Imported title", description: "Imported prose",
+          tags: [], hashtags: [], warnings: [], source: { filename: "new.mp4" } } };
+      }
       throw new Error(`Unexpected request ${url}`);
     },
     youtubeMetadataKind: field("compilation"), youtubeMetadataProject: field("old-project"),
@@ -65,13 +72,14 @@ test("render sync and local refresh preserve drafts and switch only through fres
     "youtubeMetadataTrack", "youtubeMetadataTitle", "youtubeMetadataDescription", "youtubeMetadataTags", "youtubeMetadataGenerate",
     "youtubeMetadataSwitch", "youtubeMetadataRefresh", "youtubeMetadataAssetsStatus", "youtubeMetadataAssociation",
     "youtubeUploadPlanDetails", "youtubeUploadStatus", "youtubeMetadataApprove", "youtubeMetadataUse", "youtubeMetadataStatus",
-    "youtubeLinkRepair", "youtubeChapterPreview", "youtubeMetadataAnalysis",
+    "youtubeLinkRepair", "youtubeChapterPreview", "youtubeMetadataAnalysis", "youtubeMetadataMode", "youtubeCreativeStatus", "youtubeCreativeSource", "youtubeCreativeFile",
   ]) context[key] = field();
   runInContext([
     functions("async function renderCompilationVideo", "async function reviewMasterRecovery"),
     functions("async function loadYouTubeUploads", "async function loadYouTubeMetadata"),
     functions("function refreshYouTubeMetadataSelectors", "async function importYouTubeStyle"),
     functions("function youtubeMetadataInputs", "async function generateYouTubeMetadata"),
+    functions("function showYouTubeMetadataPreview", "async function reviewProjectMixLinkRepair"),
   ].join("\n"), context);
   await context.loadYouTubeUploads();
   await context.renderCompilationVideo({ currentTarget: field() });
@@ -106,4 +114,19 @@ test("render sync and local refresh preserve drafts and switch only through fres
   assert.equal(context.youtubeMetadataTitle.value, "Unsaved title");
   assert.equal(context.youtubeMetadataInputKey(), '{"projectId":"new-project","mixId":"new-mix","sourceFilename":"new.mp4"}');
   assert.ok(calls.every((url) => !/generate|approve|\/plan/.test(url)));
+  const files = [{ name: "response.json", size: 200 }];
+  await context.importCreativeMetadata(files);
+  assert.match(context.youtubeCreativeStatus.textContent, /snapshot changed/);
+  assert.equal(context.youtubeMetadataTitle.value, "Unsaved title");
+  creativeMatches = true;
+  await context.importCreativeMetadata(files);
+  assert.match(context.youtubeCreativeStatus.textContent, /draft was kept/);
+  assert.equal(context.youtubeMetadataTitle.value, "Unsaved title");
+  confirmReplacement = true;
+  await context.importCreativeMetadata(files);
+  assert.equal(context.youtubeMetadataTitle.value, "Imported title");
+  assert.equal(context.youtubeMetadataUse.disabled, true);
+  assert.equal(context.youtubeMetadataApprove.disabled, false);
+  assert.match(context.youtubeMetadataMode.textContent, /imported creative metadata/);
+  assert.ok(calls.every((url) => !/\/approve$|\/plan$/.test(url)));
 });

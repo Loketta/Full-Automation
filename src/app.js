@@ -9,6 +9,7 @@ import { decorateProjectsWithRecordings, regenerateRejectedRecording } from "./r
 import { VIDEO_EXPORTS_DIRECTORY } from "./video.js";
 import { MIXES_DIRECTORY } from "./mixes.js";
 import { COMPILATION_VIDEOS_DIRECTORY } from "./compilation-video.js";
+import { CREATIVE_RESPONSE_MAX_BYTES } from "./creative-metadata.js";
 
 export function createApp({ client, library, projects, projectPlans, batches, videoService, mixStore, mixService, compilationVideoService, youtubeService, youtubeUploadService, youtubeMetadataService, outputDirectory, publicDirectory, logger = console, apiKey = "", startupGenerationBlock }) {
   const app = express();
@@ -246,6 +247,20 @@ export function createApp({ client, library, projects, projectPlans, batches, vi
 
   if (youtubeMetadataService) {
     app.get("/api/youtube/metadata", (_request, response) => response.json(youtubeMetadataService.state()));
+    app.post("/api/youtube/metadata/creative-brief", async (request, response) => {
+      if (!isSameOriginRequest(request)) return response.status(403).json({ error: "Export the brief from this local application." });
+      try { return response.json(await youtubeMetadataService.exportCreativeBrief(request.body ?? {})); }
+      catch (error) { return sendCreativeMetadataError(response, error, logger); }
+    });
+    app.post("/api/youtube/metadata/creative-import", express.text({ type: "text/plain", limit: CREATIVE_RESPONSE_MAX_BYTES, inflate: false }), async (request, response) => {
+      if (!isSameOriginRequest(request)) return response.status(403).json({ error: "Import the response from this local application." });
+      try { return response.json({ metadata: await youtubeMetadataService.importCreativeMetadata({ ...request.query, raw: request.body }) }); }
+      catch (error) { return sendCreativeMetadataError(response, error, logger); }
+    });
+    app.get("/api/youtube/metadata/creative-approval/:id", async (request, response) => {
+      try { return response.json(await youtubeMetadataService.verifyCreativeApproval(request.params.id)); }
+      catch (error) { return sendCreativeMetadataError(response, error, logger); }
+    });
     app.get("/api/youtube/metadata/compilation-selection", async (request, response) => {
       if (typeof request.query.filename !== "string" || !request.query.filename) return response.status(400).json({ error: "Select a completed compilation first." });
       try { return response.json(await youtubeMetadataService.resolveCompilationSelection(request.query.filename)); }
@@ -535,8 +550,9 @@ export function createApp({ client, library, projects, projectPlans, batches, vi
     }
   });
 
-  app.use((error, _request, response, _next) => {
+  app.use((error, request, response, _next) => {
     if (error?.type === "entity.too.large") {
+      if (request.path === "/api/youtube/metadata/creative-import") return response.status(413).json({ error: "Creative response exceeds the 64 KiB import limit." });
       return response.status(413).json({ error: "JSON request is too large. Project imports must be 128 KB or smaller." });
     }
     if (error instanceof SyntaxError && "body" in error) {
@@ -622,6 +638,12 @@ function sendYouTubeUploadError(response, error, logger) {
   if ([400, 404, 409, 502, 503].includes(error?.statusCode)) return response.status(error.statusCode).json({ error: error.message });
   logger.error("YouTube upload operation failed:", { name: error?.name, message: error?.message, code: error?.code });
   return response.status(500).json({ error: "YouTube upload state could not be safely updated. No replacement upload was started. Check the terminal." });
+}
+
+function sendCreativeMetadataError(response, error, logger) {
+  if ([400, 404, 409, 413, 503].includes(error?.statusCode)) return response.status(error.statusCode).json({ error: error.message });
+  logger.error("Local creative metadata operation failed:", { name: error?.name, code: error?.code });
+  return response.status(500).json({ error: "Could not prepare creative metadata. Check the local source and saved profile." });
 }
 
 function oauthCallbackPage(title, message) {

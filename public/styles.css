@@ -137,6 +137,8 @@ select { display: block; margin-top: .45rem; padding: .55rem .7rem; border: 1px 
 .youtube-metadata-grid > div { min-width: 0; }
 .youtube-metadata-grid select { box-sizing: border-box; width: 100%; text-overflow: ellipsis; }
 .youtube-metadata-grid label { margin-bottom: .45rem; }
+.creative-metadata-tools { margin-top: 1rem; border-style: solid; }
+.creative-metadata-tools > .visual-asset-drop { margin: .75rem 0 0; }
 .youtube-metadata-section button[hidden] { display: none; }
 .chapter-preview { white-space: pre-wrap; padding: .8rem; border: 1px solid #3d4664; border-radius: 8px; background: #0d101a; min-height: 3rem; }
 .youtube-analysis-proposal { margin: 1rem 0; padding: 1rem; border: 1px solid #8ef4d2; border-radius: 10px; background: #111b1a; }

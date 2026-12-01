@@ -229,6 +229,14 @@ When no reliable chapter provenance exists, metadata generation still produces a
 
 Legacy mixes may also contain recording IDs that older project files never linked. Metadata generation reports each missing ID and available recording title, distinguishes unverified legacy linkage from evidence pointing to another project, and permits a chapterless draft only when MP4 provenance is incomplete and no conflict is known. The optional repair review is offered only when the recording already stores both the selected project ID and an exact planned-track ID; names and durations are never treated as ownership evidence. Applying a reviewed repair changes project metadata only and does not alter recordings, WAVs, MP4s, or prior metadata approvals.
 
+### Creative metadata briefs
+
+Select a compilation or an individual generated track in **YouTube Metadata**. Choose **Export creative brief**, review the downloaded JSON, and share it with a writing assistant of your choice. Ask for the versioned JSON response described in the brief, then drop the response into **Import creative metadata** or use its file picker. This workflow runs locally and works without YouTube authorization. **Generate metadata from saved profile** remains available.
+
+The studio checks that the response still matches the selected source and saved context, even after a restart. It adds the saved opening, verified chapters where available, production credit and approved branding. Review the title, description, tags and final hashtag paragraph before explicitly approving. To copy a creative compilation draft into Private Upload, approve that draft first. Individual-track metadata can be reviewed and approved locally.
+
+Use the **Mandatory creative metadata tags** and **Mandatory creative metadata hashtags** profile fields for required branding. Existing recurring and genre tags are suggestions for the writer. See the [creative metadata schema and examples](docs/creative-metadata.md) for limits, source binding and manual verification.
+
 Review-state checks follow the same boundary: verified chapters require every recording to be marked **Keep**. A chapterless draft may proceed with clearly identified missing or **Unreviewed** library state, but never treats that state as accepted; an explicit **Reject** blocks generation until the user deliberately changes the mix or review decision. Recording IDs, available titles, and review evidence are included in the metadata snapshot, so a later review change makes an earlier approval stale.
 
 ### Deterministic metadata writing

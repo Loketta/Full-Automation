@@ -234,6 +234,8 @@
         <label for="youtube-style-genres">Genre vocabulary, comma-separated</label><input id="youtube-style-genres">
         <label for="youtube-style-duration-terms">Video-length terminology, comma-separated</label><input id="youtube-style-duration-terms">
         <label for="youtube-style-tags">Recurring tags, comma-separated</label><input id="youtube-style-tags">
+        <label for="youtube-style-mandatory-tags">Mandatory creative metadata tags, comma-separated</label><input id="youtube-style-mandatory-tags">
+        <label for="youtube-style-mandatory-hashtags">Mandatory creative metadata hashtags, comma-separated</label><input id="youtube-style-mandatory-hashtags">
         <label for="youtube-style-hashtags">Recurring hashtags, comma-separated</label><input id="youtube-style-hashtags">
         <label for="youtube-style-thumbnail">Thumbnail branding reference</label><input id="youtube-style-thumbnail" maxlength="500">
         <button id="youtube-style-save" type="button">Save style profile</button>
@@ -261,8 +263,19 @@
       <p id="youtube-metadata-assets-status" class="track-meta" role="status"></p>
       <p id="youtube-metadata-association" class="track-meta" role="status"></p>
       <button id="youtube-metadata-generate" type="button">Generate metadata from saved profile</button>
+      <div class="visual-asset-drop creative-metadata-tools">
+        <button id="youtube-creative-export" class="secondary" type="button">Export creative brief</button>
+        <div id="youtube-creative-drop" class="visual-asset-drop">
+          <label for="youtube-creative-file">Import creative metadata — drop a JSON response or browse</label>
+          <input id="youtube-creative-file" type="file" accept=".json,application/json" aria-describedby="youtube-creative-status">
+        </div>
+        <p id="youtube-creative-source" class="track-meta"></p>
+        <p id="youtube-creative-status" role="status"></p>
+      </div>
+      <p id="youtube-metadata-mode" class="track-meta"></p>
       <label for="youtube-metadata-title">Generated title</label><input id="youtube-metadata-title" maxlength="100">
       <label for="youtube-metadata-description">Generated description and chapters</label><textarea id="youtube-metadata-description" maxlength="5000"></textarea>
+      <p class="track-meta">Edit hashtags in the final paragraph of the description.</p>
       <label for="youtube-metadata-tags">Generated tags</label><input id="youtube-metadata-tags" maxlength="500">
       <pre id="youtube-chapter-preview" class="chapter-preview" aria-label="Chapter preview"></pre>
       <p id="youtube-metadata-analysis" class="track-meta"></p>

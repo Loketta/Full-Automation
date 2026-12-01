@@ -46,6 +46,7 @@ try {
   const mixStatus = await mixService.initialize();
   if (!mixStatus.available) console.warn(mixStatus.error);
   const compilationVideoService = new CompilationVideoService(outputDirectory, {
+    maxUploadBytes: process.env.VISUAL_ASSET_UPLOAD_MAX_BYTES,
     ffmpeg: process.env.FFMPEG_PATH || "ffmpeg",
     ffprobe: process.env.FFPROBE_PATH || "ffprobe",
     mixStore,

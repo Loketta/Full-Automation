@@ -246,6 +246,11 @@ export function createApp({ client, library, projects, projectPlans, batches, vi
 
   if (youtubeMetadataService) {
     app.get("/api/youtube/metadata", (_request, response) => response.json(youtubeMetadataService.state()));
+    app.get("/api/youtube/metadata/compilation-selection", async (request, response) => {
+      if (typeof request.query.filename !== "string" || !request.query.filename) return response.status(400).json({ error: "Select a completed compilation first." });
+      try { return response.json(await youtubeMetadataService.resolveCompilationSelection(request.query.filename)); }
+      catch (error) { return sendYouTubeUploadError(response, error, logger); }
+    });
     app.post("/api/youtube/metadata/import", async (request, response) => {
       if (!isSameOriginRequest(request)) return response.status(403).json({ error: "YouTube metadata actions are allowed only from this local application." });
       try { return response.json(await youtubeMetadataService.importChannel()); } catch (error) { return sendYouTubeUploadError(response, error, logger); }

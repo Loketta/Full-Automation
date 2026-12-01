@@ -112,6 +112,14 @@ const youtubeMetadataSwitch = document.querySelector("#youtube-metadata-switch")
 const youtubeMetadataAssetsStatus = document.querySelector("#youtube-metadata-assets-status");
 const youtubeMetadataAssociation = document.querySelector("#youtube-metadata-association");
 const youtubeMetadataGenerate = document.querySelector("#youtube-metadata-generate");
+const youtubeCreativeExport = document.querySelector("#youtube-creative-export");
+const youtubeCreativeFile = document.querySelector("#youtube-creative-file");
+const youtubeCreativeDrop = document.querySelector("#youtube-creative-drop");
+const youtubeCreativeStatus = document.querySelector("#youtube-creative-status");
+const youtubeCreativeSource = document.querySelector("#youtube-creative-source");
+const youtubeMetadataMode = document.querySelector("#youtube-metadata-mode");
+youtubeStyleFields.mandatoryTags = document.querySelector("#youtube-style-mandatory-tags");
+youtubeStyleFields.mandatoryHashtags = document.querySelector("#youtube-style-mandatory-hashtags");
 const youtubeMetadataTitle = document.querySelector("#youtube-metadata-title");
 const youtubeMetadataDescription = document.querySelector("#youtube-metadata-description");
 const youtubeMetadataTags = document.querySelector("#youtube-metadata-tags");
@@ -237,9 +245,31 @@ youtubeAnalysisExport.addEventListener("click", exportYouTubeAnalysisMetadata);
 youtubeAnalysisFile.addEventListener("change", importYouTubeStyleAnalysis);
 youtubeAnalysisAccept.addEventListener("click", acceptYouTubeStyleProposal);
 youtubeMetadataGenerate.addEventListener("click", generateYouTubeMetadata);
+youtubeCreativeExport.addEventListener("click", exportCreativeBrief);
+youtubeCreativeFile.addEventListener("change", () => importCreativeMetadata(youtubeCreativeFile.files));
+youtubeCreativeDrop.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  const canDrop = !youtubeCreativeFile.disabled;
+  event.dataTransfer.dropEffect = canDrop ? "copy" : "none";
+  youtubeCreativeDrop.classList.toggle("is-dragging", canDrop);
+});
+youtubeCreativeDrop.addEventListener("dragleave", (event) => {
+  if (!youtubeCreativeDrop.contains(event.relatedTarget)) youtubeCreativeDrop.classList.remove("is-dragging");
+});
+youtubeCreativeDrop.addEventListener("drop", (event) => {
+  event.preventDefault();
+  youtubeCreativeDrop.classList.remove("is-dragging");
+  importCreativeMetadata(event.dataTransfer.files);
+});
 youtubeLinkRepair.addEventListener("click", reviewProjectMixLinkRepair);
 youtubeMetadataApprove.addEventListener("click", approveYouTubeMetadata);
 youtubeMetadataUse.addEventListener("click", useYouTubeMetadata);
+for (const field of [youtubeMetadataTitle, youtubeMetadataDescription, youtubeMetadataTags]) {
+  field.addEventListener("input", () => {
+    if (generatedYouTubeMetadata?.mode === "creative") youtubeMetadataUse.disabled = true;
+  });
+}
 for (const field of [youtubeMetadataKind, youtubeMetadataProject, youtubeMetadataTrack, youtubeMetadataMix, youtubeMetadataSource]) {
   field.addEventListener("input", () => {
     refreshYouTubeMetadataSelectors();
@@ -1571,6 +1601,7 @@ async function loadYouTubeUploads() {
     const metadataSelected = youtubeMetadataSource.value;
     youtubeMetadataSource.replaceChildren(new Option("Choose a compilation", ""), ...data.sources.map((source) => new Option(source.filename, source.filename)));
     if (data.sources.some((source) => source.filename === metadataSelected)) youtubeMetadataSource.value = metadataSelected;
+    describeCreativeSource();
     if (youtubeMetadataKind.value === "compilation" && metadataSelected !== youtubeMetadataSource.value) invalidateYouTubeMetadata();
     if (data.sources.some((source) => source.filename === selected)) youtubeUploadSource.value = selected;
     if (selected !== youtubeUploadSource.value) {
@@ -1702,6 +1733,7 @@ function refreshYouTubeMetadataSelectors() {
     field.parentElement.hidden = field.disabled;
   }
   if (previousInputs !== youtubeMetadataInputKey()) invalidateYouTubeMetadata();
+  describeCreativeSource();
 }
 
 async function importYouTubeStyle() {
@@ -1767,7 +1799,74 @@ function invalidateYouTubeMetadata() {
   youtubeMetadataAssociation.textContent = "";
   youtubeChapterPreview.textContent = "";
   youtubeMetadataAnalysis.textContent = "";
+  youtubeMetadataMode.textContent = "";
+  youtubeCreativeStatus.textContent = "";
   youtubeMetadataStatus.textContent = "Selection changed. Generate metadata again before approval.";
+}
+
+function creativeSelection() {
+  return { kind: youtubeMetadataKind.value, ...youtubeMetadataInputs() };
+}
+
+function describeCreativeSource() {
+  const label = (field) => field.selectedOptions?.[0]?.textContent ?? field.value;
+  const source = youtubeMetadataKind.value === "individual" ? youtubeMetadataTrack : youtubeMetadataSource;
+  youtubeCreativeSource.textContent = youtubeMetadataProject.value && source.value
+    ? `Current brief source: ${label(youtubeMetadataProject)} · ${label(source)}`
+    : "Select a project and recording or compilation to prepare a brief.";
+}
+
+async function exportCreativeBrief() {
+  youtubeCreativeExport.disabled = true;
+  const revision = metadataSelectionRevision;
+  youtubeCreativeStatus.textContent = "Preparing the creative brief locally…";
+  try {
+    const { filename, brief } = await apiJson("/api/youtube/metadata/creative-brief", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(creativeSelection()),
+    });
+    if (revision !== metadataSelectionRevision) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(brief, null, 2) + "\n"], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    youtubeCreativeStatus.textContent = "Brief downloaded. Review its creative context before sharing it.";
+  } catch (error) { if (revision === metadataSelectionRevision) youtubeCreativeStatus.textContent = error.message; }
+  finally { youtubeCreativeExport.disabled = false; }
+}
+
+async function importCreativeMetadata(files) {
+  if (youtubeCreativeFile.disabled) return;
+  const [file] = files;
+  youtubeCreativeFile.value = "";
+  if (files.length !== 1 || !/\.json$/i.test(file.name)) {
+    youtubeCreativeStatus.textContent = "Choose a single creative metadata JSON file.";
+    return;
+  }
+  if (file.size > 64 * 1024) {
+    youtubeCreativeStatus.textContent = "Choose a creative response no larger than 64 KiB.";
+    return;
+  }
+  const revision = metadataSelectionRevision;
+  const query = new URLSearchParams(creativeSelection());
+  youtubeCreativeFile.disabled = true;
+  youtubeCreativeStatus.textContent = "Checking the creative response against the saved source…";
+  try {
+    const { metadata } = await apiJson(`/api/youtube/metadata/creative-import?${query}`, {
+      method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: file,
+    });
+    if (revision !== metadataSelectionRevision) return;
+    if ((generatedYouTubeMetadata || metadataDraftValues().some(Boolean)) &&
+        !window.confirm("This response matches the selected source. Replace the current metadata draft?")) {
+      youtubeCreativeStatus.textContent = "Response matches the source. Your current draft was kept.";
+      return;
+    }
+    invalidateYouTubeMetadata();
+    showYouTubeMetadataPreview(metadata);
+    youtubeCreativeStatus.textContent = "Creative response matches the current saved source. Review the assembled metadata before approving.";
+  } catch (error) { if (revision === metadataSelectionRevision) youtubeCreativeStatus.textContent = error.message; }
+  finally { youtubeCreativeFile.disabled = false; }
 }
 
 async function generateYouTubeMetadata() {
@@ -1785,9 +1884,25 @@ async function generateYouTubeMetadata() {
       youtubeMetadataStatus.textContent = "Your edits were preserved. Generate again when ready to replace them.";
       return;
     }
-    generatedYouTubeMetadata = data.metadata; youtubeMetadataTitle.value = data.metadata.title; youtubeMetadataDescription.value = data.metadata.description; youtubeMetadataTags.value = data.metadata.tags.join(", "); youtubeChapterPreview.textContent = data.metadata.chapters || (individual ? "No chapters for individual-track metadata." : "No verified chapters are available; no timestamps were guessed."); youtubeMetadataAnalysis.classList.toggle("warning", data.metadata.warnings.length > 0); youtubeMetadataAnalysis.textContent = `Provenance: ${data.metadata.provenanceStatus ?? "not applicable"}. Project/mix linkage: ${data.metadata.linkageDiagnostics?.status ?? "not applicable"}. ${describeGenreAnalysis(data.metadata.genreAnalysis)} Tags: ${data.metadata.tags.join(", ") || "none"}. Hashtags: ${data.metadata.hashtags.join(" ") || "none"}. ${data.metadata.warnings.join(" ")}`; youtubeLinkRepair.hidden = individual || !data.metadata.linkageDiagnostics?.missingRecordings?.some((item) => item.repairable); youtubeMetadataApprove.disabled = false; youtubeMetadataUse.disabled = individual; youtubeMetadataStatus.textContent = data.metadata.chapters || individual ? "Metadata generated locally. Review and edit every field before approval." : "Metadata generated without chapters. Review the provenance and project-link warnings and all fields before approval.";
+    showYouTubeMetadataPreview(data.metadata);
   } catch (error) { if (revision === metadataSelectionRevision) youtubeMetadataStatus.textContent = error.message; }
   finally { youtubeMetadataGenerate.disabled = false; }
+}
+
+function showYouTubeMetadataPreview(metadata) {
+  const individual = metadata.kind === "individual";
+  generatedYouTubeMetadata = metadata;
+  youtubeMetadataMode.textContent = metadata.mode === "creative" ? "Preview from imported creative metadata" : "Preview generated from saved profile";
+  youtubeMetadataTitle.value = metadata.title;
+  youtubeMetadataDescription.value = metadata.description;
+  youtubeMetadataTags.value = metadata.tags.join(", ");
+  youtubeChapterPreview.textContent = metadata.chapters || (individual ? "No chapters for individual-track metadata." : "No verified chapters are available; no timestamps were guessed.");
+  youtubeMetadataAnalysis.classList.toggle("warning", metadata.warnings.length > 0);
+  youtubeMetadataAnalysis.textContent = `Provenance: ${metadata.provenanceStatus ?? "not applicable"}. Project/mix linkage: ${metadata.linkageDiagnostics?.status ?? "not applicable"}. ${describeGenreAnalysis(metadata.genreAnalysis)} Tags: ${metadata.tags.join(", ") || "none"}. Hashtags: ${metadata.hashtags.join(" ") || "none"}. ${metadata.warnings.join(" ")}`;
+  youtubeLinkRepair.hidden = individual || !metadata.linkageDiagnostics?.missingRecordings?.some((item) => item.repairable);
+  youtubeMetadataApprove.disabled = false;
+  youtubeMetadataUse.disabled = individual || metadata.mode === "creative";
+  youtubeMetadataStatus.textContent = metadata.chapters || individual ? "Review and edit every field before approval." : "Review the provenance and project-link warnings before approval.";
 }
 
 function describeGenreAnalysis(analysis) {
@@ -1811,13 +1926,51 @@ async function reviewProjectMixLinkRepair() {
 }
 
 async function approveYouTubeMetadata() {
-  if (!generatedYouTubeMetadata) return;
-  try { await apiJson("/api/youtube/metadata/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: generatedYouTubeMetadata.kind, projectId: generatedYouTubeMetadata.projectId, trackId: generatedYouTubeMetadata.trackId, mixId: generatedYouTubeMetadata.mixId, sourceFilename: generatedYouTubeMetadata.source.filename, inputSnapshot: generatedYouTubeMetadata.inputSnapshot, title: youtubeMetadataTitle.value, description: youtubeMetadataDescription.value, tags: youtubeMetadataTags.value }) }); youtubeMetadataStatus.textContent = "Approved metadata saved for this exact project, source, profile and provenance state."; }
-  catch (error) { youtubeMetadataStatus.textContent = error.message; }
+  const metadata = generatedYouTubeMetadata;
+  if (!metadata) return;
+  const draft = metadataDraftValues();
+  const [title, description, tags] = draft;
+  try {
+    const result = await apiJson("/api/youtube/metadata/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: metadata.kind, mode: metadata.mode, projectId: metadata.projectId, trackId: metadata.trackId,
+        mixId: metadata.mixId, sourceFilename: metadata.source.filename, inputSnapshot: metadata.inputSnapshot, title, description, tags,
+      }),
+    });
+    if (generatedYouTubeMetadata !== metadata) return;
+    const editedWhileSaving = JSON.stringify(draft) !== JSON.stringify(metadataDraftValues());
+    if (metadata.mode === "creative" && metadata.kind === "compilation") {
+      metadata.approvalId = editedWhileSaving ? undefined : result.approval.id;
+      youtubeMetadataUse.disabled = editedWhileSaving;
+    }
+    youtubeMetadataStatus.textContent = editedWhileSaving ? "The earlier draft was approved. Review and approve your latest edits." :
+      "Approved metadata saved for this exact project, source, profile and provenance state.";
+  } catch (error) { if (generatedYouTubeMetadata === metadata) youtubeMetadataStatus.textContent = error.message; }
 }
 
-function useYouTubeMetadata() {
-  if (!generatedYouTubeMetadata) return; youtubeUploadSource.value = generatedYouTubeMetadata.source.filename; youtubeUploadTitle.value = youtubeMetadataTitle.value; youtubeUploadDescription.value = youtubeMetadataDescription.value; youtubeUploadTags.value = youtubeMetadataTags.value; approvedYouTubeUploadPlan = undefined; youtubeUploadPlanDetails.replaceChildren(); youtubeMetadataStatus.textContent = "Copied to the Private Upload form. Upload still requires its normal review and explicit confirmation.";
+async function useYouTubeMetadata() {
+  const metadata = generatedYouTubeMetadata;
+  if (!metadata || youtubeMetadataUse.disabled) return;
+  if (metadata.mode === "creative") {
+    const draft = JSON.stringify(metadataDraftValues());
+    try { await apiJson(`/api/youtube/metadata/creative-approval/${encodeURIComponent(metadata.approvalId)}`); }
+    catch (error) {
+      if (generatedYouTubeMetadata === metadata) {
+        youtubeMetadataUse.disabled = true;
+        youtubeMetadataStatus.textContent = error.message;
+      }
+      return;
+    }
+    if (generatedYouTubeMetadata !== metadata || draft !== JSON.stringify(metadataDraftValues()) || youtubeMetadataUse.disabled) return;
+  }
+  youtubeUploadSource.value = metadata.source.filename;
+  youtubeUploadTitle.value = youtubeMetadataTitle.value;
+  youtubeUploadDescription.value = youtubeMetadataDescription.value;
+  youtubeUploadTags.value = youtubeMetadataTags.value;
+  approvedYouTubeUploadPlan = undefined;
+  youtubeUploadPlanDetails.replaceChildren();
+  youtubeMetadataStatus.textContent = "Copied to the Private Upload form. Upload still requires its normal review and explicit confirmation.";
 }
 
 function renderYouTubeUploadRecords(records) {

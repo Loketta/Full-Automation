@@ -44,6 +44,73 @@ test("metadata generation integrates the real local stores and reports invalid s
   assert.equal(selection.mixId, mix.id);
   assert.match(selection.message, /Verified/);
   const generated = await metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.match(generated.title, /Synthetic Project/); assert.match(generated.description, /00:00 Alpha/); assert.match(generated.chapters, /00:20 Beta/); assert.equal(generated.timeline.length, 3); assert.doesNotMatch(generated.description, /grounded in|project's saved theme|generation prompt|BPM|key signature/i);
+  await metadata.saveProfile({ ...metadata.state().profile, mandatoryTags: ["Blackwall"], mandatoryHashtags: ["#Blackwall"], footer: "Return to the Blackwall." });
+  const choice = { kind: "compilation", projectId: project.id, mixId: mix.id, sourceFilename };
+  const briefReply = await fetch(`${base}/api/youtube/metadata/creative-brief`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(choice),
+  });
+  assert.equal(briefReply.status, 200);
+  const { filename, brief } = await briefReply.json();
+  assert.equal(filename, "synthetic-project-creative-brief.json");
+  assert.equal(brief.source.durationSeconds, 60);
+  assert.deepEqual(brief.intendedTracks.map((track) => track.title), ["Alpha", "Beta", "Gamma"]);
+  assert.match(brief.intendedTracks[0].prompt, /No vocals/);
+  assert.match(brief.creativeEvidence, /No independent audio analysis/);
+  assert.doesNotMatch(JSON.stringify(brief), /test-secret|synthetic\.mp4|\.test-tmp|oauth|outputFingerprint/i);
+  const creativeReply = {
+    schemaVersion: brief.schemaVersion, briefId: brief.briefId, sourceSnapshot: brief.sourceSnapshot, metadataType: brief.metadataType,
+    title: "Steel After Dark | 1 Minute", description: "Mechanical rhythms carry the tension from one piece to the next.",
+    listeningRecommendations: ["For focused late-night listening."], tags: ["blackwall", "industrial pulse"], hashtags: ["#BLACKWALL", "#IndustrialPulse"],
+  };
+  const creativeImportUrl = `${base}/api/youtube/metadata/creative-import?${new URLSearchParams(choice)}`;
+  const postCreative = (body) => fetch(creativeImportUrl, { method: "POST", headers: { "Content-Type": "text/plain" }, body });
+  const response = await postCreative(JSON.stringify(creativeReply));
+  assert.equal(response.status, 200);
+  const creative = (await response.json()).metadata;
+  assert.deepEqual(creative.tags, ["Blackwall", "industrial pulse"]);
+  assert.deepEqual(creative.hashtags, ["#Blackwall", "#IndustrialPulse"]);
+  assert.match(creative.description, /^Music for the late nights\.\n\nMechanical[\s\S]+Tracklist\n00:00 Alpha[\s\S]+Google Lyria[\s\S]+Return to the Blackwall\.\n\n#Blackwall #IndustrialPulse$/);
+  assert.equal(metadata.state().approvals.length, 0);
+  for (const [raw, expected] of [
+    ["{broken", 400],
+    [JSON.stringify({ ...creativeReply, schemaVersion: 2 }), 400],
+    [JSON.stringify({ ...creativeReply, chapterTimestamps: ["00:00"] }), 400],
+    [JSON.stringify({ ...creativeReply, title: "Steel After Dark | 2 Hours" }), 400],
+    [JSON.stringify({ ...creativeReply, description: "<script>alert(1)</script>" }), 400],
+    [JSON.stringify({ ...creativeReply, description: "A".repeat(4950) }), 400],
+    [JSON.stringify({ ...creativeReply, tags: ["B".repeat(499)] }), 400],
+    [JSON.stringify({ ...creativeReply, description: "Tracklist\n99:99 Invented" }), 400],
+    [JSON.stringify({ ...creativeReply, hashtags: ["#Two Words"] }), 400],
+    [JSON.stringify({ ...creativeReply, tags: ["Industrial", "industrial"] }), 400],
+    [JSON.stringify({ ...creativeReply, briefId: "0".repeat(64) }), 409],
+    [JSON.stringify({ ...creativeReply, metadataType: "individual" }), 400],
+    ["x".repeat(65537), 413],
+  ]) {
+    assert.equal((await postCreative(raw)).status, expected, raw.slice(0, 90));
+  }
+  await assert.rejects(() => metadata.approve({ ...choice, ...creative, description: creative.description.replace("00:20 Beta", "00:21 Fake") }), /verified tracklist/);
+  const approval = await metadata.approve({ ...choice, ...creative });
+  assert.equal(approval.mode, "creative");
+  assert.deepEqual(await metadata.verifyCreativeApproval(approval.id), { valid: true });
+  const reopened = new YouTubeMetadataService({ store: new YouTubeMetadataStore(output), projects, library, mixStore, uploadService, compilationVideoService });
+  await reopened.initialize();
+  assert.equal((await reopened.importCreativeMetadata({ ...choice, raw: JSON.stringify(creativeReply) })).inputSnapshot, creative.inputSnapshot);
+  await metadata.saveProfile({ ...metadata.state().profile, footer: "Updated credit and branding." });
+  await assert.rejects(() => metadata.verifyCreativeApproval(approval.id), /changed after approval/);
+  await assert.rejects(() => metadata.importCreativeMetadata({ ...choice, raw: JSON.stringify(creativeReply) }), /saved information changed/);
+  const unrelated = await projects.import({ version: 1, name: "Other Project", theme: "Instrumental ambient.", tracks: [{ title: "Other", direction: "Slow", prompt: "Compose a very slow instrumental ambient recording." }] });
+  await assert.rejects(() => metadata.importCreativeMetadata({ ...choice, projectId: unrelated.id, raw: JSON.stringify(creativeReply) }), /project|source/i);
+  const individual = { kind: "individual", projectId: project.id, trackId: project.tracks[0].id };
+  const individualBrief = (await metadata.exportCreativeBrief(individual)).brief;
+  assert.deepEqual(individualBrief.intendedTracks.map((track) => track.title), ["Alpha"]);
+  assert.equal(individualBrief.source.durationSeconds, undefined);
+  const individualReply = { ...creativeReply, sourceSnapshot: individualBrief.sourceSnapshot, briefId: individualBrief.briefId, metadataType: "individual", title: "Steel Pulse" };
+  const individualPreview = await metadata.importCreativeMetadata({ ...individual, raw: JSON.stringify(individualReply) });
+  assert.equal(individualPreview.chapters, "");
+  assert.equal((await metadata.approve({ ...individual, ...individualPreview })).sourceFingerprint.length, 64);
+  await writeFile(path.join(output, recordings[0].filename), "changed synthetic recording");
+  await assert.rejects(() => metadata.importCreativeMetadata({ ...individual, raw: JSON.stringify(individualReply) }), /saved information changed/);
+  await assert.rejects(() => metadata.importCreativeMetadata({ ...individual, trackId: project.tracks[1].id, raw: JSON.stringify(individualReply) }), /saved information changed/);
   await library.update(recordings[0].id, { reviewStatus: "Unreviewed" }); await assert.rejects(() => metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }), /verified chapter.*unreviewed/i);
   await library.update(recordings[0].id, { reviewStatus: "Reject" }); await assert.rejects(() => metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }), /verified chapter.*rejected/i);
   await library.update(recordings[0].id, { reviewStatus: "Keep" }); assert.match((await metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename })).chapters, /00:00 Alpha/);

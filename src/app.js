@@ -10,8 +10,9 @@ import { VIDEO_EXPORTS_DIRECTORY } from "./video.js";
 import { MIXES_DIRECTORY } from "./mixes.js";
 import { COMPILATION_VIDEOS_DIRECTORY } from "./compilation-video.js";
 import { CREATIVE_RESPONSE_MAX_BYTES } from "./creative-metadata.js";
+import { THUMBNAIL_MAX_BYTES } from "./thumbnails.js";
 
-export function createApp({ client, library, projects, projectPlans, batches, videoService, mixStore, mixService, compilationVideoService, youtubeService, youtubeUploadService, youtubeMetadataService, outputDirectory, publicDirectory, logger = console, apiKey = "", startupGenerationBlock }) {
+export function createApp({ client, library, projects, projectPlans, batches, videoService, mixStore, mixService, compilationVideoService, thumbnails, youtubeService, youtubeUploadService, youtubeMetadataService, outputDirectory, publicDirectory, logger = console, apiKey = "", startupGenerationBlock }) {
   const app = express();
   let generationInProgress = false;
   const batchCoordinator = batches ? new BatchCoordinator({
@@ -215,6 +216,50 @@ export function createApp({ client, library, projects, projectPlans, batches, vi
       if (!isSameOriginRequest(_request)) return response.status(403).json({ error: "YouTube connection changes are allowed only from this local application." });
       try { return response.json({ connection: await youtubeService.disconnect() }); }
       catch (error) { return sendYouTubeError(response, error, logger); }
+    });
+  }
+
+  if (thumbnails && youtubeUploadService) {
+    app.get("/api/thumbnails/:id/image", async (request, response) => {
+      try {
+        const { body } = await thumbnails.read(request.params.id);
+        return response.set("Cache-Control", "no-store").type("jpeg").send(body);
+      } catch (error) { return sendThumbnailError(response, error, logger); }
+    });
+    app.post("/api/thumbnails", async (request, response) => {
+      if (!isSameOriginRequest(request)) return response.status(403).json({ error: "Use the local thumbnail controls." });
+      try {
+        const { filename, action, timestamp, id } = request.body ?? {};
+        const source = await youtubeUploadService.thumbnailSource(filename);
+        const provenance = compilationVideoService?.getExportProvenance(filename);
+        const loopDuration = provenance?.outputFingerprint === source.fingerprint ? provenance.visualLoopDuration : undefined;
+        let thumbnail;
+        switch (action) {
+          case "ensure": thumbnail = await thumbnails.ensure(source, loopDuration); break;
+          case "automatic": thumbnail = await thumbnails.generate(source, { loopDuration, activate: true }); break;
+          case "preview":
+            if (typeof timestamp !== "number") return response.status(400).json({ error: "Enter a frame timestamp in seconds." });
+            thumbnail = await thumbnails.generate(source, { timestamp });
+            break;
+          case "activate": thumbnail = await thumbnails.activate(source, id); break;
+          default: return response.status(400).json({ error: "Choose a supported thumbnail action." });
+        }
+        return response.json({ thumbnail, videoDuration: source.duration });
+      } catch (error) { return sendThumbnailError(response, error, logger); }
+    });
+    app.post("/api/thumbnails/custom", express.raw({ type: "application/octet-stream", limit: THUMBNAIL_MAX_BYTES - 1, inflate: false }), async (request, response) => {
+      if (!isSameOriginRequest(request)) return response.status(403).json({ error: "Use the local thumbnail controls." });
+      if (!Buffer.isBuffer(request.body)) return response.status(400).json({ error: "Select a JPEG or PNG file." });
+      try {
+        const source = await youtubeUploadService.thumbnailSource(request.query.filename);
+        const thumbnail = await thumbnails.generate(source, { image: request.body, activate: true });
+        return response.json({ thumbnail, videoDuration: source.duration });
+      } catch (error) { return sendThumbnailError(response, error, logger); }
+    });
+    app.post("/api/youtube/uploads/:uploadId/thumbnail", async (request, response) => {
+      if (!isSameOriginRequest(request)) return response.status(403).json({ error: "Use the local thumbnail controls." });
+      try { return response.json({ upload: await youtubeUploadService.retryThumbnail(request.params.uploadId) }); }
+      catch (error) { return sendThumbnailError(response, error, logger); }
     });
   }
 
@@ -551,7 +596,11 @@ export function createApp({ client, library, projects, projectPlans, batches, vi
   });
 
   app.use((error, request, response, _next) => {
+    if (request.path === "/api/thumbnails/custom" && error?.type === "encoding.unsupported") {
+      return response.status(415).json({ error: "Send an uncompressed JPEG or PNG file as the request body." });
+    }
     if (error?.type === "entity.too.large") {
+      if (request.path === "/api/thumbnails/custom") return response.status(413).json({ error: "Choose a JPEG or PNG smaller than 2 MB." });
       if (request.path === "/api/youtube/metadata/creative-import") return response.status(413).json({ error: "Creative response exceeds the 64 KiB import limit." });
       return response.status(413).json({ error: "JSON request is too large. Project imports must be 128 KB or smaller." });
     }
@@ -644,6 +693,12 @@ function sendCreativeMetadataError(response, error, logger) {
   if ([400, 404, 409, 413, 503].includes(error?.statusCode)) return response.status(error.statusCode).json({ error: error.message });
   logger.error("Local creative metadata operation failed:", { name: error?.name, code: error?.code });
   return response.status(500).json({ error: "Could not prepare creative metadata. Check the local source and saved profile." });
+}
+
+function sendThumbnailError(response, error, logger) {
+  if ([400, 404, 409, 413, 503].includes(error?.statusCode)) return response.status(error.statusCode).json({ error: error.message });
+  logger.error("Thumbnail operation failed:", { name: error?.name, code: error?.code });
+  return response.status(500).json({ error: "The thumbnail operation could not be completed. Check the local terminal and available disk space." });
 }
 
 function oauthCallbackPage(title, message) {

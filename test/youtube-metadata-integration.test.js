@@ -28,7 +28,7 @@ test("metadata generation integrates the real local stores and reports invalid s
   const uploadStore = new YouTubeUploadStore(output, "test-secret"); const uploadService = new YouTubeUploadService(output, {}, uploadStore, { probe: async () => ({ duration: 60, streams: [{ codecType: "video", duration: 60 }, { codecType: "audio", duration: 60 }] }) }); await uploadService.initialize(); const source = await uploadService.describeSource(sourceFilename);
   await writeFile(path.join(output, "compilation-video-exports.json"), JSON.stringify({ version: 1, exports: [{ filename: sourceFilename, outputFingerprint: source.fingerprint, masterFilename: "synthetic.wav", duration: 60, mixId: mix.id, mixExportSnapshot: "mix-snapshot", timeline }] }));
   const compilationVideoService = new CompilationVideoService(output, { runner: { async check() {} }, mixStore }); await compilationVideoService.initialize();
-  const metadata = new YouTubeMetadataService({ store: new YouTubeMetadataStore(output), projects, library, mixStore, uploadService, compilationVideoService }); await metadata.initialize(); await metadata.saveProfile({ titleTemplate: "{project} | {duration} {genre}", compilationTitleTemplate: "{project} | {duration} Mix", introduction: "Beyond the Blackwall", tags: ["cyberpunk"], hashtags: ["#cyberpunk"] });
+  const metadata = new YouTubeMetadataService({ store: new YouTubeMetadataStore(output), projects, library, mixStore, uploadService, compilationVideoService }); await metadata.initialize(); await metadata.saveProfile({ titleTemplate: "{project} | {duration} {genre}", compilationTitleTemplate: "{project} | {duration} Mix", introduction: "Music for {mood_or_scene}.", tags: ["cyberpunk"], hashtags: ["#cyberpunk"] });
   const app = createApp({ youtubeMetadataService: metadata, youtubeUploadService: uploadService, projects, library, outputDirectory: output, publicDirectory: output });
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -44,6 +44,9 @@ test("metadata generation integrates the real local stores and reports invalid s
   assert.equal(selection.mixId, mix.id);
   assert.match(selection.message, /Verified/);
   const generated = await metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.match(generated.title, /Synthetic Project/); assert.match(generated.description, /00:00 Alpha/); assert.match(generated.chapters, /00:20 Beta/); assert.equal(generated.timeline.length, 3); assert.doesNotMatch(generated.description, /grounded in|project's saved theme|generation prompt|BPM|key signature/i);
+  assert.deepEqual(generated.description.match(/Music for /g), ["Music for "]);
+  assert.doesNotMatch(generated.warnings.join(" "), /Introduction template|mood_or_scene/);
+  assert.equal(metadata.state().profile.introduction, "Music for {mood_or_scene}.");
   await metadata.saveProfile({ ...metadata.state().profile, mandatoryTags: ["Blackwall"], mandatoryHashtags: ["#Blackwall"], footer: "Return to the Blackwall." });
   const choice = { kind: "compilation", projectId: project.id, mixId: mix.id, sourceFilename };
   const briefReply = await fetch(`${base}/api/youtube/metadata/creative-brief`, {
@@ -70,6 +73,7 @@ test("metadata generation integrates the real local stores and reports invalid s
   assert.deepEqual(creative.tags, ["Blackwall", "industrial pulse"]);
   assert.deepEqual(creative.hashtags, ["#Blackwall", "#IndustrialPulse"]);
   assert.match(creative.description, /^Music for the late nights\.\n\nMechanical[\s\S]+Tracklist\n00:00 Alpha[\s\S]+Google Lyria[\s\S]+Return to the Blackwall\.\n\n#Blackwall #IndustrialPulse$/);
+  assert.doesNotMatch(creative.warnings.join(" "), /Introduction template|mood_or_scene/);
   assert.equal(metadata.state().approvals.length, 0);
   for (const [raw, expected] of [
     ["{broken", 400],
@@ -107,6 +111,8 @@ test("metadata generation integrates the real local stores and reports invalid s
   const individualReply = { ...creativeReply, sourceSnapshot: individualBrief.sourceSnapshot, briefId: individualBrief.briefId, metadataType: "individual", title: "Steel Pulse" };
   const individualPreview = await metadata.importCreativeMetadata({ ...individual, raw: JSON.stringify(individualReply) });
   assert.equal(individualPreview.chapters, "");
+  assert.deepEqual(individualPreview.description.match(/Music for /g), ["Music for "]);
+  await assert.rejects(() => metadata.approve({ ...individual, ...individualPreview, description: `${individualPreview.description}\n\nMusic for the night.` }), /exactly one/);
   assert.equal((await metadata.approve({ ...individual, ...individualPreview })).sourceFingerprint.length, 64);
   await writeFile(path.join(output, recordings[0].filename), "changed synthetic recording");
   await assert.rejects(() => metadata.importCreativeMetadata({ ...individual, raw: JSON.stringify(individualReply) }), /saved information changed/);

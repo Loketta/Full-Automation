@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { YouTubeUploadService, YouTubeUploadStore } from "../src/youtube-uploads.js";
+import { YouTubeResumableTransport, YouTubeUploadService, YouTubeUploadStore } from "../src/youtube-uploads.js";
 
 async function fixture(t, overrides = {}) {
   const root = await mkdtemp(path.join(process.cwd(), ".test-tmp-youtube-upload-")); t.after(() => rm(root, { recursive: true, force: true }));
@@ -16,19 +16,137 @@ async function fixture(t, overrides = {}) {
     async uploadChunk(values) { calls.chunks.push(values); return values.end + 1 === values.total ? { status: 201, completed: true, data: { id: "video-123", status: { containsSyntheticMedia: true } } } : { status: 308, range: `bytes=0-${values.end}` }; },
     async querySession(values) { calls.queries.push(values); return { status: 308, range: undefined }; },
   };
-  const service = new YouTubeUploadService(output, connection, store, { transport, chunkSize: overrides.chunkSize ?? 4, probe: async () => ({ duration: 3640.15, streams: [{ codecType: "video" }, { codecType: "audio" }] }), randomUUID: () => "upload-1", now: () => new Date("2026-11-03T12:00:00Z"), sleep: overrides.sleep ?? (async () => {}) });
+  const service = new YouTubeUploadService(output, connection, store, { transport, thumbnails: overrides.thumbnails, chunkSize: overrides.chunkSize ?? 4, probe: async () => ({ duration: 3640.15, streams: [{ codecType: "video" }, { codecType: "audio" }] }), randomUUID: () => "upload-1", now: () => new Date("2026-11-03T12:00:00Z"), sleep: overrides.sleep ?? (async () => {}) });
   await service.initialize();
   return { root, output, filename, store, connection, transport, service, calls };
 }
 
 async function approvedPlan(values, extra = {}) {
-  return values.service.plan({ filename: values.filename, title: "Industrial Afterhours", description: "One hour compilation", tags: "cyberpunk, industrial", ...extra });
+  return values.service.plan({ filename: values.filename, title: "Industrial Afterhours", description: "Music for the late nights.\n\nOne hour compilation", tags: "cyberpunk, industrial", ...extra });
 }
 
 test("plan binds exact private metadata, source fingerprint, and verified channel", async (t) => {
   const values = await fixture(t); const plan = await approvedPlan(values);
   assert.equal(plan.visibility, "private"); assert.equal(plan.containsSyntheticMedia, true); assert.match(plan.disclosureReason, /Lyria/); assert.equal(plan.channel.id, "UC-destination"); assert.equal(plan.source.duration, 3640.15); assert.equal(plan.source.size, 10); assert.match(plan.source.fingerprint, /^[a-f0-9]{64}$/); assert.ok(plan.snapshot);
   assert.deepEqual(plan.tags, ["cyberpunk", "industrial"]);
+});
+
+test("manual private upload planning requires exactly one thematic opening", async (t) => {
+  const values = await fixture(t);
+  await assert.rejects(values.service.thumbnailSource("../escape.mp4"), /Invalid compilation/);
+  for (const description of ["One hour compilation.", "Music for the night\n\nCompilation.",
+    "Music for the night.\n\nMusic for the weekend.\n\nCompilation."]) {
+    await assert.rejects(approvedPlan(values, { description }), /exactly one standalone thematic opening/);
+  }
+  assert.equal(values.calls.sessions.length, 0);
+});
+
+test("thumbnail plan binding, independent failure, restart and exact-target retry", async (t) => {
+  let selection = { id: "first", fingerprint: "first-hash" };
+  const body = Buffer.from("approved JPEG fixture");
+  const thumbnails = {
+    async current() { return selection; },
+    async readApproved(_source, thumbnail) {
+      assert.equal(thumbnail.id, "second");
+      return { body };
+    },
+  };
+  const values = await fixture(t, { thumbnails });
+  let applied = 0;
+  values.transport.setThumbnail = async ({ token, videoId, body: sent }) => {
+    applied++;
+    assert.equal(values.store.list()[0].status, "Completed");
+    assert.equal(token, "temporary-access");
+    assert.equal(videoId, "video-123");
+    assert.deepEqual(sent, body);
+    if (applied === 1) throw new Error("network failure");
+  };
+  const first = await approvedPlan(values);
+  assert.deepEqual(first.thumbnail, selection);
+  selection = { id: "second", fingerprint: "second-hash" };
+  const input = { filename: values.filename, title: first.title, description: first.description, tags: first.tags, snapshot: first.snapshot };
+  await assert.rejects(values.service.start(input), /plan.*changed/);
+  assert.equal(values.calls.sessions.length, 0);
+  const second = await approvedPlan(values);
+  await values.service.start({ ...input, snapshot: second.snapshot });
+  await values.service.waitForIdle();
+  const [completed] = values.service.list();
+  assert.equal(completed.status, "Completed");
+  assert.equal(completed.thumbnailStatus, "Failed");
+  assert.equal(applied, 1);
+  const restartedStore = new YouTubeUploadStore(values.output, "oauth-client-secret");
+  const restarted = new YouTubeUploadService(values.output, values.connection, restartedStore, {
+    thumbnails, transport: values.transport, probe: values.service.probe,
+  });
+  await restarted.initialize();
+  assert.equal(restarted.list()[0].thumbnailStatus, "Failed");
+  assert.equal(applied, 1);
+  const unverifiedChannel = restarted.youtubeConnection;
+  restarted.youtubeConnection = { async getVerifiedUploadContext() { return { channel: { id: "other" }, getAccessToken: async () => "wrong" }; } };
+  const mismatch = await restarted.retryThumbnail(completed.id);
+  assert.match(mismatch.thumbnailMessage, /Reconnect.*channel/);
+  assert.equal(applied, 1);
+  restarted.youtubeConnection = unverifiedChannel;
+  selection = { id: "third", fingerprint: "third-hash" };
+  const retry = await restarted.retryThumbnail(completed.id);
+  assert.equal(retry.status, "Completed");
+  assert.equal(retry.thumbnailStatus, "Succeeded");
+  assert.equal(applied, 2);
+  assert.equal(values.calls.sessions.length, 1);
+  await assert.rejects(restarted.retryThumbnail(completed.id), /already applied/);
+});
+
+test("a failed video upload never sends the approved thumbnail", async (t) => {
+  let applied = 0;
+  const values = await fixture(t, {
+    thumbnails: { async current() { return { id: "pending", fingerprint: "hash" }; } },
+    transport: {
+      async createSession() { return { sessionUrl: "https://upload.test/session" }; },
+      async uploadChunk() { return { status: 403 }; },
+      async setThumbnail() { applied++; },
+    },
+  });
+  const plan = await approvedPlan(values);
+  await values.service.start({ filename: values.filename, ...plan });
+  await values.service.waitForIdle();
+  assert.notEqual(values.service.list()[0].status, "Completed");
+  assert.equal(applied, 0);
+});
+
+test("a thumbnail change during upload admission is caught before a YouTube session starts", async (t) => {
+  let current = { id: "reviewed", fingerprint: "first" };
+  const values = await fixture(t, {
+    thumbnails: { async current() { return current; } },
+    connection: { async getVerifiedUploadContext() {
+      return { channel: { id: "channel", name: "Test" }, async getAccessToken() {
+        current = { id: "changed", fingerprint: "second" };
+        return "test";
+      } };
+    } },
+  });
+  const plan = await approvedPlan(values);
+  await values.service.start({ filename: values.filename, ...plan });
+  await values.service.waitForIdle();
+  assert.equal(values.calls.sessions.length, 0);
+  assert.equal(values.service.list()[0].status, "PlanChanged");
+  assert.equal((await approvedPlan(values)).thumbnail.id, "changed");
+});
+
+test("thumbnail transport uses only the media endpoint and explains OAuth and quota failures", async () => {
+  for (const [status, reason, message] of [
+    [401, "authError", /Reconnect/],
+    [403, "quotaExceeded", /quota/],
+    [403, "forbidden", /eligibility/],
+  ]) {
+    const transport = new YouTubeResumableTransport(async (url, request) => {
+      assert.equal(url.pathname, "/upload/youtube/v3/thumbnails/set");
+      assert.equal(url.searchParams.get("videoId"), "target");
+      assert.equal(request.method, "POST");
+      assert.equal(request.headers["Content-Type"], "image/jpeg");
+      return new Response(JSON.stringify({ error: { errors: [{ reason }] } }), { status });
+    });
+    await assert.rejects(transport.setThumbnail({ token: "mock", videoId: "target", body: Buffer.from("jpeg") }), message);
+  }
 });
 
 test("streams bounded chunks, reports progress, and records only private completion", async (t) => {
@@ -101,8 +219,8 @@ test("persistence failure while recording a runner failure blocks every further 
     probe: async () => ({ duration: 60, streams: [{ codecType: "video" }, { codecType: "audio" }] }), chunkSize: 4,
     transport: { async createSession() { return { sessionUrl: "https://upload.test/session" }; }, async uploadChunk() { throw new Error("network failure"); }, async querySession() { throw new Error("network failure"); } }, sleep: async () => {},
   });
-  const plan = await service.plan({ filename: "one.mp4", title: "One" });
-  await service.start({ filename: "one.mp4", title: "One", snapshot: plan.snapshot }); failUpdates = true; await service.waitForIdle();
+  const plan = await service.plan({ filename: "one.mp4", title: "One", description: "Music for the night.\n\nOne compilation." });
+  await service.start({ filename: "one.mp4", title: "One", description: plan.description, snapshot: plan.snapshot }); failUpdates = true; await service.waitForIdle();
   assert.equal(service.status().blocked, true); assert.match(service.status().message, /manual investigation/i);
   await assert.rejects(() => service.plan({ filename: "two.mp4", title: "Two" }), /blocked.*manual investigation/i);
 });

@@ -33,6 +33,7 @@ export class CompilationVideoService {
     this.randomUUID = dependencies.randomUUID ?? crypto.randomUUID;
     this.mixStore = dependencies.mixStore;
     this.mixService = dependencies.mixService;
+    this.thumbnails = dependencies.thumbnails;
     this.fs = {
       mkdir: dependencies.mkdir ?? mkdir, readFile: dependencies.readFile ?? readFile, readdir: dependencies.readdir ?? readdir,
       rm: dependencies.rm ?? rm, stat: dependencies.stat ?? stat,
@@ -162,17 +163,27 @@ export class CompilationVideoService {
       }));
       await assertFile(this.fs.stat, temporaryPath, "FFmpeg did not produce a complete compilation video.");
       const outputMedia = await this.probe(temporaryPath);
-      validateCompilationOutput(outputMedia, inputs.audioDuration, this.toleranceSeconds);
+      const validated = validateCompilationOutput(outputMedia, inputs.audioDuration, this.toleranceSeconds);
       if (await exists(this.fs.stat, finalPath)) throw new CompilationConflictError("The output filename became occupied. Nothing was overwritten.");
       try { await this.fs.publish(temporaryPath, finalPath); }
       catch (error) { if (error?.code === "EEXIST") throw new CompilationConflictError("The output filename became occupied. Nothing was overwritten."); throw error; }
       unpublishedFinalPath = finalPath;
       await this.fs.rm(temporaryPath, { force: true }).catch(() => {});
       const mixProvenance = provenance.verified ? provenance : undefined;
-      const record = { filename: outputFilename, outputFingerprint: await hashFile(finalPath), masterFilename, assetFilename, duration: inputs.audioDuration, mixId: mixProvenance?.mixId, mixExportSnapshot: mixProvenance?.snapshot, timeline: mixProvenance?.timeline, provenanceStatus: provenance.status, provenanceDiagnostic: provenance.message, createdAt: new Date().toISOString() };
+      const record = { filename: outputFilename, outputFingerprint: await hashFile(finalPath), masterFilename, assetFilename, visualLoopDuration: inputs.visualDuration, duration: inputs.audioDuration, mixId: mixProvenance?.mixId, mixExportSnapshot: mixProvenance?.snapshot, timeline: mixProvenance?.timeline, provenanceStatus: provenance.status, provenanceDiagnostic: provenance.message, createdAt: new Date().toISOString() };
       try { await this.#persistProvenance(record); } catch (error) { await this.fs.rm(finalPath, { force: true }).catch(() => {}); throw error; }
       unpublishedFinalPath = undefined;
-      return { filename: outputFilename, duration: inputs.audioDuration, downloadUrl: `/compilation-videos/${encodeURIComponent(outputFilename)}` };
+      const result = { filename: outputFilename, duration: inputs.audioDuration, downloadUrl: `/compilation-videos/${encodeURIComponent(outputFilename)}` };
+      if (this.thumbnails) {
+        try {
+          result.thumbnail = await this.thumbnails.ensure({
+            filename: outputFilename, path: finalPath, fingerprint: record.outputFingerprint, duration: validated.videoDuration,
+          }, record.visualLoopDuration);
+        } catch {
+          result.thumbnailWarning = "The video was saved, but its thumbnail could not be generated. Retry from the thumbnail controls.";
+        }
+      }
+      return result;
     } catch (error) {
       if (temporaryPath) await this.fs.rm(temporaryPath, { force: true }).catch(() => {});
       if (unpublishedFinalPath) await this.fs.rm(unpublishedFinalPath, { force: true }).catch(() => {});

@@ -290,10 +290,29 @@
       <p class="warning"><strong>Private only:</strong> every upload in this milestone is enforced as Private by the server. There is no Public, Unlisted, scheduled, or automatic upload option.</p>
       <label for="youtube-upload-source">Completed compilation MP4</label>
       <select id="youtube-upload-source"><option value="">Choose a completed compilation</option></select>
+      <div id="thumbnail-tools" class="thumbnail-tools" hidden>
+        <div id="thumbnail-current"></div>
+        <p id="thumbnail-status" role="status"></p>
+        <div class="track-actions">
+          <button id="thumbnail-automatic" class="secondary" type="button">Generate automatic thumbnail</button>
+        </div>
+        <details>
+          <summary>Choose a different frame or image</summary>
+          <label for="thumbnail-time">Frame timestamp in seconds</label>
+          <input id="thumbnail-time" type="number" min="0" step="any">
+          <button id="thumbnail-preview" class="secondary" type="button">Preview frame</button>
+          <div id="thumbnail-candidate"></div>
+          <div id="thumbnail-drop" class="visual-asset-drop">
+            <label for="thumbnail-file">Drop or browse for a JPEG or PNG under 2 MB</label>
+            <input id="thumbnail-file" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png">
+          </div>
+        </details>
+      </div>
       <label for="youtube-upload-title">Video title</label>
       <input id="youtube-upload-title" maxlength="100">
       <label for="youtube-upload-description">Description</label>
       <textarea id="youtube-upload-description" maxlength="5000"></textarea>
+      <p class="track-meta">Begin with one standalone “Music for…” sentence, then a blank line.</p>
       <label for="youtube-upload-tags">Comma-separated tags</label>
       <input id="youtube-upload-tags" maxlength="500">
       <button id="youtube-upload-plan" type="button">Review private upload plan</button>

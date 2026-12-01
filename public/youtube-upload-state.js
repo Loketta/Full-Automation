@@ -6,5 +6,6 @@ export function formatUploadBytes(bytes) {
 }
 export function formatUploadDuration(seconds) { const value = Number(seconds) || 0; return `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, "0")}`; }
 export function buildYouTubeUploadConfirmation(plan) {
-  return `Upload this completed compilation to YouTube?\n\nDestination: ${plan.channel.name}${plan.channel.handle ? ` (${plan.channel.handle})` : ""}\nChannel ID: ${plan.channel.id}\nFile: ${plan.source.filename}\nSize: ${formatUploadBytes(plan.source.size)}\nDuration: ${formatUploadDuration(plan.source.duration)}\nTitle: ${plan.title}\nVisibility: PRIVATE\nAltered/synthetic content: YES — Google Lyria-generated music\n\nThis explicitly starts one resumable upload. It will not publish, schedule, or make the video Public or Unlisted.`;
+  const thumbnail = plan.thumbnail ? "Apply the reviewed thumbnail after the video is saved privately." : "No local thumbnail selected.";
+  return `Upload this completed compilation to YouTube?\n\nDestination: ${plan.channel.name}${plan.channel.handle ? ` (${plan.channel.handle})` : ""}\nChannel ID: ${plan.channel.id}\nFile: ${plan.source.filename}\nSize: ${formatUploadBytes(plan.source.size)}\nDuration: ${formatUploadDuration(plan.source.duration)}\nTitle: ${plan.title}\nVisibility: PRIVATE\nAltered/synthetic content: YES — Google Lyria-generated music\nThumbnail: ${thumbnail}\n\nThis explicitly starts one resumable upload. It will not publish, schedule, or make the video Public or Unlisted.`;
 }

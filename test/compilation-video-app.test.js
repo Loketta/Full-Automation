@@ -11,6 +11,7 @@ test("compilation video API requires an approved snapshot, renders, and download
   const output = path.join(root, "output");
   const service = new CompilationVideoService(output, {
     minimumSourceDuration: 0, randomUUID: () => "api",
+    thumbnails: { async ensure() { throw new Error("Thumbnail decoder unavailable"); } },
     runner: { async check() {}, async run(_exe, args) { await writeFile(args.at(-1), "downloadable compilation"); } },
     probe: async (filePath) => filePath.endsWith("master.wav")
       ? { formatName: "wav", duration: 3.2, streams: [{ codecType: "audio", codecName: "pcm_s24le", sampleRate: 48000, channels: 2, duration: 3.2 }] }
@@ -31,5 +32,6 @@ test("compilation video API requires an approved snapshot, renders, and download
   assert.equal(stale.status, 409);
   const response = await fetch(`${base}/api/compilation-videos/render`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ masterFilename: "master.wav", assetFilename: "loop.mp4", outputFilename: plan.outputFilename, snapshot: plan.snapshot }) });
   assert.equal(response.status, 201); const { video } = await response.json();
+  assert.match(video.thumbnailWarning, /video was saved.*thumbnail/i);
   const download = await fetch(`${base}${video.downloadUrl}`); assert.equal(download.status, 200); assert.match(download.headers.get("content-disposition"), /attachment/); assert.equal(await download.text(), "downloadable compilation");
 });

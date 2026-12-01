@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { CompilationVideoService, validateCompilationOutput } from "../src/compilation-video.js";
 import { probeMedia, SpawnProcessRunner } from "../src/video.js";
@@ -20,8 +21,16 @@ test("real FFmpeg pipeline loops a short visual across the complete WAV and vali
   const originalWav = await readFile(wav); const originalAsset = await readFile(asset);
   const source = await probeMedia(runner, ffprobe, wav); const visual = await probeMedia(runner, ffprobe, asset);
   assert.ok(source.duration / visual.duration >= 40, "The test must cross at least 40 loop boundaries to exercise cumulative timestamp behavior.");
-  const plan = await service.plan({ masterFilename: "synthetic.wav", assetFilename: "loop.mp4", title: "Synthetic Compilation" });
-  const exported = await service.render({ masterFilename: "synthetic.wav", assetFilename: "loop.mp4", outputFilename: plan.outputFilename, snapshot: plan.snapshot });
+  const localUpload = (contents) => Object.assign(Readable.from([contents]), {
+    get: (header) => header === "X-Visual-Asset-Filename" ? "loop.mp4" : undefined,
+  });
+  await assert.rejects(service.importAsset(localUpload(Buffer.from("corrupt MP4"))), /intact MP4/);
+  const imported = await service.importAsset(localUpload(originalAsset));
+  assert.equal(imported.filename, "loop-2.mp4");
+  assert.equal(imported.duration, visual.duration);
+  assert.deepEqual(await readFile(path.join(service.assetsDirectory, imported.filename)), originalAsset);
+  const plan = await service.plan({ masterFilename: "synthetic.wav", assetFilename: imported.filename, title: "Synthetic Compilation" });
+  const exported = await service.render({ masterFilename: "synthetic.wav", assetFilename: imported.filename, outputFilename: plan.outputFilename, snapshot: plan.snapshot });
   const media = await probeMedia(runner, ffprobe, path.join(output, "compilation-videos", exported.filename));
   const validation = validateCompilationOutput(media, source.duration, 0.5);
   assert.equal(media.streams.find((stream) => stream.codecType === "video").pixelFormat, "yuv420p");

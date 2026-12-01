@@ -209,20 +209,24 @@ export class SpawnProcessRunner {
   }
 }
 
-export async function probeMedia(runner, executable, filePath) {
+export async function probeMedia(runner, executable, filePath, { validateFrames = false } = {}) {
   const result = await runner.capture(executable, [
     "-v", "error",
-    "-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height,pix_fmt,duration,sample_rate,channels",
+    ...(validateFrames ? ["-protocol_whitelist", "file", "-format_whitelist", "mov", "-select_streams", "V:0", "-count_frames"] : []),
+    "-show_entries", "format=format_name,duration:format_tags=major_brand:stream=codec_type,codec_name,width,height,pix_fmt,duration,sample_rate,channels,nb_read_frames",
     "-of", "json",
     filePath,
   ]);
+  if (validateFrames && result.stderr?.trim()) throw new VideoRenderError("FFprobe reported media decoding errors.");
   try {
     const parsed = JSON.parse(result.stdout);
     return {
       duration: numericDuration(parsed?.format?.duration),
       formatName: parsed?.format?.format_name,
+      ...(validateFrames ? { majorBrand: parsed?.format?.tags?.major_brand?.trim() } : {}),
       streams: Array.isArray(parsed?.streams) ? parsed.streams.map((stream) => ({
         codecType: stream.codec_type,
+        ...(validateFrames ? { framesRead: Number(stream.nb_read_frames) } : {}),
         codecName: stream.codec_name,
         width: Number(stream.width) || undefined,
         height: Number(stream.height) || undefined,

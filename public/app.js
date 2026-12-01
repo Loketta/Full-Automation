@@ -66,6 +66,9 @@ const mixStatus = document.querySelector("#mix-status");
 const mixPlanDetails = document.querySelector("#mix-plan-details");
 const compilationMaster = document.querySelector("#compilation-master");
 const compilationAsset = document.querySelector("#compilation-asset");
+const compilationAssetDrop = document.querySelector("#compilation-asset-drop");
+const compilationAssetFile = document.querySelector("#compilation-asset-file");
+const compilationAssetImportStatus = document.querySelector("#compilation-asset-import-status");
 const compilationTitle = document.querySelector("#compilation-title");
 const compilationRefresh = document.querySelector("#compilation-refresh");
 const compilationPlanButton = document.querySelector("#compilation-plan");
@@ -193,7 +196,25 @@ loadYouTubeConnection();
 loadYouTubeUploads();
 loadYouTubeMetadata();
 
-compilationRefresh.addEventListener("click", loadCompilationSources);
+compilationRefresh.addEventListener("click", () => loadCompilationSources());
+compilationAssetFile.addEventListener("change", () => importCompilationAsset(compilationAssetFile.files));
+compilationAssetDrop.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  const files = [...event.dataTransfer.items].filter((item) => item.kind === "file");
+  const supported = !compilationAssetFile.disabled && files.length === 1 &&
+    (!files[0].type || ["video/mp4", "application/octet-stream"].includes(files[0].type));
+  event.dataTransfer.dropEffect = supported ? "copy" : "none";
+  compilationAssetDrop.classList.toggle("is-dragging", supported);
+});
+compilationAssetDrop.addEventListener("dragleave", (event) => {
+  if (!compilationAssetDrop.contains(event.relatedTarget)) compilationAssetDrop.classList.remove("is-dragging");
+});
+compilationAssetDrop.addEventListener("drop", (event) => {
+  event.preventDefault();
+  compilationAssetDrop.classList.remove("is-dragging");
+  importCompilationAsset(event.dataTransfer.files);
+});
 for (const input of [compilationMaster, compilationAsset, compilationTitle]) input.addEventListener("input", invalidateCompilationPlan);
 compilationPlanButton.addEventListener("click", reviewCompilationPlan);
 compilationRecoveryPlanButton.addEventListener("click", reviewMasterRecovery);
@@ -1354,12 +1375,41 @@ async function renderApprovedMix(event) {
   finally { controls.forEach((control) => { control.disabled = false; }); }
 }
 
-async function loadCompilationSources() {
+async function importCompilationAsset(files) {
+  if (compilationAssetFile.disabled) return;
+  const [file] = files;
+  compilationAssetFile.value = "";
+  if (files.length !== 1 || !/\.mp4$/i.test(file.name)) {
+    compilationAssetImportStatus.textContent = "Choose one MP4 visual asset.";
+    return;
+  }
+  compilationAssetFile.disabled = true;
+  compilationRefresh.disabled = true;
+  compilationAssetImportStatus.textContent = "Importing and validating the MP4 locally…";
+  try {
+    const { asset } = await apiJson("/api/compilation-videos/assets", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream", "X-Visual-Asset-Filename": encodeURIComponent(file.name) },
+      body: file,
+    });
+    await loadCompilationSources(asset.filename);
+    compilationAssetImportStatus.textContent = compilationAsset.value === asset.filename
+      ? `Imported and selected ${asset.filename}.`
+      : `Imported ${asset.filename}. Use Refresh local assets if it does not appear.`;
+  } catch (error) {
+    compilationAssetImportStatus.textContent = error.message;
+  } finally {
+    compilationAssetFile.disabled = false;
+    compilationRefresh.disabled = false;
+  }
+}
+
+async function loadCompilationSources(preferredAsset) {
   compilationStatus.textContent = "Loading completed WAV masters and visual assets…";
   invalidateCompilationPlan();
   try {
     const data = await apiJson("/api/compilation-videos/sources");
-    const selectedMaster = compilationMaster.value; const selectedAsset = compilationAsset.value;
+    const selectedMaster = compilationMaster.value; const selectedAsset = preferredAsset ?? compilationAsset.value;
     compilationMaster.replaceChildren(new Option("Choose a WAV master", ""), ...data.masters.map((item) => new Option(item.filename, item.filename)));
     compilationAsset.replaceChildren(new Option("Choose a visual asset", ""), ...data.assets.map((item) => new Option(item.filename, item.filename)));
     if (data.masters.some((item) => item.filename === selectedMaster)) compilationMaster.value = selectedMaster;
@@ -1378,11 +1428,17 @@ async function reviewCompilationPlan() {
   invalidateCompilationPlan();
   compilationPlanButton.disabled = true;
   compilationStatus.textContent = "Inspecting the selected WAV and visual with FFprobe…";
+  const inputs = { masterFilename: compilationMaster.value, assetFilename: compilationAsset.value, title: compilationTitle.value };
   try {
     const data = await apiJson("/api/compilation-videos/plan", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ masterFilename: compilationMaster.value, assetFilename: compilationAsset.value, title: compilationTitle.value }),
+      body: JSON.stringify(inputs),
     });
+    if (inputs.masterFilename !== compilationMaster.value || inputs.assetFilename !== compilationAsset.value ||
+        inputs.title !== compilationTitle.value) {
+      compilationStatus.textContent = "The selected inputs changed. Review the assembly plan again.";
+      return;
+    }
     approvedCompilationPlan = data.plan;
     const plan = data.plan;
     const summary = document.createElement("p");

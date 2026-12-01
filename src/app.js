@@ -154,6 +154,17 @@ export function createApp({ client, library, projects, projectPlans, batches, vi
   }
 
   if (compilationVideoService) {
+    app.post("/api/compilation-videos/assets", async (request, response) => {
+      if (!isSameOriginRequest(request)) return response.status(403).json({ error: "Import visual assets from this local application." });
+      if (!request.is("application/octet-stream")) return response.status(415).json({ error: "Send a single MP4 file as the request body." });
+      try {
+        return response.status(201).json({ asset: await compilationVideoService.importAsset(request) });
+      } catch (error) {
+        if ([400, 413, 503].includes(error.statusCode)) return response.status(error.statusCode).json({ error: error.message });
+        logger.error("Visual asset import failed:", { code: error.code, message: error.message });
+        return response.status(500).json({ error: "Could not save the visual asset. Check available disk space and the visual-assets directory permissions." });
+      }
+    });
     app.get("/api/compilation-videos/sources", async (_request, response) => {
       try { return response.json({ ...await compilationVideoService.listSources(), status: compilationVideoService.status() }); }
       catch (error) { return sendCompilationVideoError(response, error, logger); }

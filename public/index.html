@@ -169,6 +169,11 @@
       <select id="compilation-master"><option value="">Choose a WAV master</option></select>
       <label for="compilation-asset">Looping visual asset</label>
       <select id="compilation-asset"><option value="">Choose a visual asset</option></select>
+      <div id="compilation-asset-drop" class="visual-asset-drop">
+        <label for="compilation-asset-file">Drop one MP4 here or browse for a file</label>
+        <input id="compilation-asset-file" type="file" accept=".mp4,video/mp4" aria-describedby="compilation-asset-import-status">
+        <p id="compilation-asset-import-status" role="status" aria-live="polite"></p>
+      </div>
       <label for="compilation-title">Video title or output filename</label>
       <input id="compilation-title" maxlength="160" placeholder="Industrial Afterhours">
       <div class="track-actions">

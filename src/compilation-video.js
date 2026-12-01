@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import { Writable } from "node:stream";
 import { buildMixTimeline, MIXES_DIRECTORY, MINIMUM_MIX_DURATION_SECONDS } from "./mixes.js";
 import { probeMedia, SpawnProcessRunner, VISUAL_ASSETS_DIRECTORY } from "./video.js";
+import { DEFAULT_VISUAL_ASSET_UPLOAD_BYTES, importVisualAsset } from "./visual-assets.js";
 
 export const COMPILATION_VIDEOS_DIRECTORY = "compilation-videos";
 const WIDTH = 1920;
@@ -22,6 +23,11 @@ export class CompilationVideoService {
     this.ffprobe = dependencies.ffprobe ?? "ffprobe";
     this.runner = dependencies.runner ?? new SpawnProcessRunner();
     this.probe = dependencies.probe ?? ((filePath) => probeMedia(this.runner, this.ffprobe, filePath));
+    this.probeUpload = dependencies.probeUpload ?? ((filePath) => probeMedia(this.runner, this.ffprobe, filePath, { validateFrames: true }));
+    this.maxUploadBytes = Number(dependencies.maxUploadBytes ?? DEFAULT_VISUAL_ASSET_UPLOAD_BYTES);
+    if (!Number.isSafeInteger(this.maxUploadBytes) || this.maxUploadBytes <= 0) {
+      throw new Error("VISUAL_ASSET_UPLOAD_MAX_BYTES must be a positive integer.");
+    }
     this.minimumSourceDuration = dependencies.minimumSourceDuration ?? MINIMUM_MIX_DURATION_SECONDS;
     this.toleranceSeconds = dependencies.toleranceSeconds ?? 1.5;
     this.randomUUID = dependencies.randomUUID ?? crypto.randomUUID;
@@ -67,6 +73,10 @@ export class CompilationVideoService {
   }
 
   status() { return { available: this.available, error: this.error, active: this.active }; }
+
+  importAsset(request) {
+    return importVisualAsset(request, { directory: this.assetsDirectory, probe: this.probeUpload, maxBytes: this.maxUploadBytes });
+  }
   getExportProvenance(filename) { const record = this.provenance.find((item) => item.filename === filename); return record ? structuredClone(record) : undefined; }
   diagnoseMasterProvenance(filename) {
     if (!this.mixStore) return { status: "incomplete", verified: false, message: "Mix storage is unavailable, so automatic chapter provenance cannot be recorded." };

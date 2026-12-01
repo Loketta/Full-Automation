@@ -109,6 +109,11 @@ select { display: block; margin-top: .45rem; padding: .55rem .7rem; border: 1px 
 .compilation-video-section { margin-top: 3rem; }
 .compilation-video-section > h2 { font-size: 2rem; margin: .25rem 0; }
 .compilation-video-section select { width: 100%; margin-bottom: 1rem; }
+.visual-asset-drop { border: 1px dashed currentColor; border-radius: .5rem; padding: .75rem; margin-bottom: 1rem; }
+.visual-asset-drop input { width: 100%; min-width: 0; }
+.visual-asset-drop.is-dragging { outline: 2px solid currentColor; background: rgb(255 255 255 / 10%); }
+.visual-asset-drop p { margin-bottom: 0; }
+.visual-asset-drop p:empty { margin: 0; }
 .compilation-plan-details { margin-top: 1rem; padding: .8rem; border-left: 3px solid #8ef4d2; background: #14211f; color: #dffdf3; overflow-wrap: anywhere; }
 .compilation-plan-details:empty { display: none; }
 .youtube-section { margin-top: 3rem; }

@@ -250,10 +250,16 @@
       <div class="youtube-metadata-grid">
         <div><label for="youtube-metadata-kind">Metadata type</label><select id="youtube-metadata-kind"><option value="compilation">Compilation video</option><option value="individual">Individual track</option></select></div>
         <div><label for="youtube-metadata-project">Completed music project</label><select id="youtube-metadata-project"><option value="">Choose a project</option></select></div>
-        <div><label for="youtube-metadata-track">Generated project track</label><select id="youtube-metadata-track"><option value="">Choose a track</option></select></div>
+        <div hidden><label for="youtube-metadata-track">Generated project track</label><select id="youtube-metadata-track" disabled><option value="">Choose a track</option></select></div>
         <div><label for="youtube-metadata-mix">Audio mix</label><select id="youtube-metadata-mix"><option value="">Choose a mix</option></select></div>
         <div><label for="youtube-metadata-source">Completed compilation MP4</label><select id="youtube-metadata-source"><option value="">Choose a compilation</option></select></div>
       </div>
+      <div class="track-actions">
+        <button id="youtube-metadata-refresh" class="secondary" type="button">Refresh local assets</button>
+        <button id="youtube-metadata-switch" class="secondary" type="button" hidden></button>
+      </div>
+      <p id="youtube-metadata-assets-status" class="track-meta" role="status"></p>
+      <p id="youtube-metadata-association" class="track-meta" role="status"></p>
       <button id="youtube-metadata-generate" type="button">Generate metadata from saved profile</button>
       <label for="youtube-metadata-title">Generated title</label><input id="youtube-metadata-title" maxlength="100">
       <label for="youtube-metadata-description">Generated description and chapters</label><textarea id="youtube-metadata-description" maxlength="5000"></textarea>

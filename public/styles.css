@@ -133,7 +133,11 @@ select { display: block; margin-top: .45rem; padding: .55rem .7rem; border: 1px 
 .youtube-upload-record progress { width: 100%; }
 .youtube-metadata-section { margin-top: 3rem; }
 .youtube-metadata-section textarea { min-height: 110px; }
-.youtube-metadata-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin: 1rem 0; }
+.youtube-metadata-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin: 1rem 0; }
+.youtube-metadata-grid > div { min-width: 0; }
+.youtube-metadata-grid select { box-sizing: border-box; width: 100%; text-overflow: ellipsis; }
+.youtube-metadata-grid label { margin-bottom: .45rem; }
+.youtube-metadata-section button[hidden] { display: none; }
 .chapter-preview { white-space: pre-wrap; padding: .8rem; border: 1px solid #3d4664; border-radius: 8px; background: #0d101a; min-height: 3rem; }
 .youtube-analysis-proposal { margin: 1rem 0; padding: 1rem; border: 1px solid #8ef4d2; border-radius: 10px; background: #111b1a; }
 .youtube-analysis-proposal li { margin-bottom: .5rem; }

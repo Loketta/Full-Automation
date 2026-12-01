@@ -136,6 +136,48 @@ export class YouTubeMetadataService {
     return { kind: "compilation", projectId, mixId, source, title, description, tags, hashtags: hashtagList, chapters, timeline, thematicOpening: opening, aiProductionCredit: profile.aiProductionCredit, provenanceStatus: chapters ? "verified" : (provenance?.provenanceStatus ?? "incomplete"), linkageDiagnostics, reviewEvidence, genreAnalysis: { primaryGenres: copy.primaryGenres, secondaryInfluences: copy.secondaryInfluences, omittedFields: [...copy.omittedFields, ...(!uses.length ? ["listening uses (insufficient support)"] : [])] }, selectedGenreProfiles: selectedGenreNames, warnings: [chapterWarning, renderedIntroduction.warning, selectedGenres.length ? "" : "No reviewed genre profile matched this project; neutral instrumental wording was used."].filter(Boolean), channelId: BEYOND_BLACKWALL_CHANNEL_ID, inputSnapshot };
   }
 
+  async resolveCompilationSelection(sourceFilename) {
+    const provenance = this.compilationVideoService?.getExportProvenance(sourceFilename);
+    if (!provenance?.outputFingerprint || !provenance.masterFilename || !provenance.mixId ||
+        !provenance.mixExportSnapshot || !provenance.timeline?.length) {
+      return { message: "Automatic selection is unavailable because the MP4 has incomplete provenance. Select the project and mix manually or review recovery." };
+    }
+    const source = await this.uploadService.describeSource(sourceFilename);
+    if (source.fingerprint !== provenance.outputFingerprint) throw new MetadataConflictError("The MP4 fingerprint conflicts with its saved provenance.");
+    const master = this.compilationVideoService.diagnoseMasterProvenance(provenance.masterFilename);
+    if (!master.verified) return { message: `Automatic selection is unavailable. ${master.message}` };
+    if (master.mixId !== provenance.mixId || master.snapshot !== provenance.mixExportSnapshot ||
+        JSON.stringify(master.timeline) !== JSON.stringify(provenance.timeline)) {
+      throw new MetadataConflictError("The MP4 provenance conflicts with the retained WAV mix export.");
+    }
+    const timeline = validateCompletedTimeline(master.timeline, source.duration, provenance.duration);
+    const projects = this.projects.list();
+    const owners = new Set();
+    for (const { trackId } of timeline) {
+      const links = projects.flatMap((project) => project.tracks
+        .filter((track) => track.libraryTrackId === trackId)
+        .map((track) => ({ projectId: project.id, trackId: track.id })));
+      if (links.length !== 1) {
+        return { message: links.length ? "Automatic selection is unavailable because a recording has ambiguous project links." :
+          "Automatic selection is unavailable because a recording has no saved project link. Select sources manually or review recovery." };
+      }
+      let recording;
+      try { recording = this.library.get(trackId); }
+      catch (error) {
+        if (error.statusCode !== 404) throw error;
+        return { message: "Automatic selection is unavailable because a recording is missing from the Track Library." };
+      }
+      const [owner] = links;
+      if ((recording.projectId && recording.projectId !== owner.projectId) ||
+          (recording.plannedTrackId && recording.plannedTrackId !== owner.trackId)) {
+        throw new MetadataConflictError("Saved recording ownership conflicts with its project link.");
+      }
+      owners.add(owner.projectId);
+    }
+    if (owners.size !== 1) return { message: "Automatic selection is unavailable because the exported mix spans multiple projects." };
+    return { projectId: [...owners][0], mixId: master.mixId, message: "Verified the compilation’s WAV export, audio mix and project links." };
+  }
+
   async diagnoseProjectMixAssociation({ projectId, mixId, sourceFilename }) {
     const project = this.projects.get(projectId); const mix = this.mixStore.get(mixId); const source = await this.uploadService.describeSource(sourceFilename); const provenance = this.compilationVideoService?.getExportProvenance(sourceFilename);
     if (provenance?.outputFingerprint && provenance.outputFingerprint !== source.fingerprint) throw new MetadataConflictError("The compilation MP4 fingerprint conflicts with its saved provenance. Diagnostics were stopped.");

@@ -8,6 +8,8 @@ import { MixStore } from "../src/mixes.js";
 import { CompilationVideoService } from "../src/compilation-video.js";
 import { YouTubeUploadService, YouTubeUploadStore } from "../src/youtube-uploads.js";
 import { YouTubeMetadataService, YouTubeMetadataStore } from "../src/youtube-metadata.js";
+import { createApp } from "../src/app.js";
+import { once } from "node:events";
 
 test("metadata generation integrates the real local stores and reports invalid selections", async (t) => {
   const output = await mkdtemp(path.join(process.cwd(), ".test-tmp-youtube-metadata-integration-")); t.after(() => rm(output, { recursive: true, force: true }));
@@ -27,11 +29,26 @@ test("metadata generation integrates the real local stores and reports invalid s
   await writeFile(path.join(output, "compilation-video-exports.json"), JSON.stringify({ version: 1, exports: [{ filename: sourceFilename, outputFingerprint: source.fingerprint, masterFilename: "synthetic.wav", duration: 60, mixId: mix.id, mixExportSnapshot: "mix-snapshot", timeline }] }));
   const compilationVideoService = new CompilationVideoService(output, { runner: { async check() {} }, mixStore }); await compilationVideoService.initialize();
   const metadata = new YouTubeMetadataService({ store: new YouTubeMetadataStore(output), projects, library, mixStore, uploadService, compilationVideoService }); await metadata.initialize(); await metadata.saveProfile({ titleTemplate: "{project} | {duration} {genre}", compilationTitleTemplate: "{project} | {duration} Mix", introduction: "Beyond the Blackwall", tags: ["cyberpunk"], hashtags: ["#cyberpunk"] });
+  const app = createApp({ youtubeMetadataService: metadata, youtubeUploadService: uploadService, projects, library, outputDirectory: output, publicDirectory: output });
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const sourcesResponse = await fetch(`${base}/api/youtube/uploads`);
+  assert.equal(sourcesResponse.status, 200);
+  assert.equal((await sourcesResponse.json()).sources[0].filename, sourceFilename);
+  const selectionResponse = await fetch(`${base}/api/youtube/metadata/compilation-selection?filename=${sourceFilename}`);
+  assert.equal(selectionResponse.status, 200);
+  const selection = await selectionResponse.json();
+  assert.equal(selection.projectId, project.id);
+  assert.equal(selection.mixId, mix.id);
+  assert.match(selection.message, /Verified/);
   const generated = await metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.match(generated.title, /Synthetic Project/); assert.match(generated.description, /00:00 Alpha/); assert.match(generated.chapters, /00:20 Beta/); assert.equal(generated.timeline.length, 3); assert.doesNotMatch(generated.description, /grounded in|project's saved theme|generation prompt|BPM|key signature/i);
   await library.update(recordings[0].id, { reviewStatus: "Unreviewed" }); await assert.rejects(() => metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }), /verified chapter.*unreviewed/i);
   await library.update(recordings[0].id, { reviewStatus: "Reject" }); await assert.rejects(() => metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }), /verified chapter.*rejected/i);
   await library.update(recordings[0].id, { reviewStatus: "Keep" }); assert.match((await metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename })).chapters, /00:00 Alpha/);
   const chapterless = new YouTubeMetadataService({ store: metadata.store, projects, library, mixStore, uploadService, compilationVideoService: { getExportProvenance: () => undefined } });
+  assert.match((await chapterless.resolveCompilationSelection(sourceFilename)).message, /incomplete provenance/);
   const acceptedFallback = await chapterless.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.equal(acceptedFallback.chapters, ""); assert.deepEqual(acceptedFallback.reviewEvidence.map((item) => item.state), ["accepted", "accepted", "accepted"]);
   await library.update(recordings[0].id, { reviewStatus: "Unreviewed" }); const unreviewedFallback = await chapterless.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.equal(unreviewedFallback.chapters, ""); assert.match(unreviewedFallback.warnings.join(" "), new RegExp(`${recordings[0].id}.*unreviewed`, "i"));
   const staleSnapshot = unreviewedFallback.inputSnapshot; await library.update(recordings[0].id, { reviewStatus: "Keep" }); const reviewedFallback = await chapterless.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.notEqual(reviewedFallback.inputSnapshot, staleSnapshot); await assert.rejects(() => chapterless.approve({ projectId: project.id, mixId: mix.id, sourceFilename, inputSnapshot: staleSnapshot, title: unreviewedFallback.title, description: unreviewedFallback.description, tags: unreviewedFallback.tags }), /changed/);
@@ -39,4 +56,11 @@ test("metadata generation integrates the real local stores and reports invalid s
   await library.delete(recordings[1].id); const missingFallback = await chapterless.generate({ projectId: project.id, mixId: mix.id, sourceFilename }); assert.equal(missingFallback.chapters, ""); assert.match(missingFallback.warnings.join(" "), new RegExp(`${recordings[1].id}.*missing library record`, "i"));
   await assert.rejects(() => metadata.generate({ projectId: "missing", mixId: mix.id, sourceFilename }), (error) => error instanceof ProjectNotFoundError && error.statusCode === 404);
   await writeFile(path.join(sourceDirectory, sourceFilename), "changed source"); await assert.rejects(() => metadata.generate({ projectId: project.id, mixId: mix.id, sourceFilename }), /fingerprint conflicts with its saved provenance/);
+  await assert.rejects(() => metadata.resolveCompilationSelection(sourceFilename), /fingerprint conflicts/);
+  await writeFile(path.join(sourceDirectory, sourceFilename), "synthetic completed mp4");
+  const duplicate = await mixStore.create({ title: "Duplicate WAV association", trackIds: mix.trackIds, crossfadeSeconds: 0 });
+  await mixStore.recordExport(duplicate.id, { filename: "synthetic.wav", snapshot: "other", timeline });
+  const ambiguous = await metadata.resolveCompilationSelection(sourceFilename);
+  assert.equal(ambiguous.projectId, undefined);
+  assert.match(ambiguous.message, /2 saved WAV export records/);
 });

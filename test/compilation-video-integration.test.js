@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { CompilationVideoService, validateCompilationOutput } from "../src/compilation-video.js";
 import { probeMedia, SpawnProcessRunner } from "../src/video.js";
+import { ThumbnailService } from "../src/thumbnails.js";
 
 test("real FFmpeg pipeline loops a short visual across the complete WAV and validates 1080p output", { timeout: 120_000 }, async (t) => {
   const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg"; const ffprobe = process.env.FFPROBE_PATH || "ffprobe";
@@ -13,7 +14,9 @@ test("real FFmpeg pipeline loops a short visual across the complete WAV and vali
   catch (error) { const reason = `Compilation video integration skipped: FFmpeg and FFprobe are required (${error.message}).`; if (process.env.REQUIRE_FFMPEG_INTEGRATION === "1") assert.fail(reason); t.skip(reason); return; }
   const root = await mkdtemp(path.join(process.cwd(), ".test-tmp-compilation-real-")); t.after(() => rm(root, { recursive: true, force: true }));
   const output = path.join(root, "output");
-  const service = new CompilationVideoService(output, { ffmpeg, ffprobe, minimumSourceDuration: 0, toleranceSeconds: 0.5, randomUUID: () => "real" });
+  const thumbnails = new ThumbnailService(output, { ffmpeg, ffprobe });
+  await thumbnails.initialize();
+  const service = new CompilationVideoService(output, { thumbnails, ffmpeg, ffprobe, minimumSourceDuration: 0, toleranceSeconds: 0.5, randomUUID: () => "real" });
   await service.initialize();
   const wav = path.join(output, "mixes", "synthetic.wav"); const asset = path.join(output, "visual-assets", "loop.mp4");
   await runner.run(ffmpeg, ["-hide_banner", "-loglevel", "error", "-n", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=4", "-c:a", "pcm_s24le", "-ac", "2", wav]);
@@ -31,6 +34,9 @@ test("real FFmpeg pipeline loops a short visual across the complete WAV and vali
   assert.deepEqual(await readFile(path.join(service.assetsDirectory, imported.filename)), originalAsset);
   const plan = await service.plan({ masterFilename: "synthetic.wav", assetFilename: imported.filename, title: "Synthetic Compilation" });
   const exported = await service.render({ masterFilename: "synthetic.wav", assetFilename: imported.filename, outputFilename: plan.outputFilename, snapshot: plan.snapshot });
+  assert.equal(exported.thumbnail?.timestamp, visual.duration / 2, exported.thumbnailWarning);
+  assert.equal(exported.thumbnail.videoFingerprint, service.getExportProvenance(exported.filename).outputFingerprint);
+  assert.ok(exported.thumbnail.size < 2_000_000);
   const media = await probeMedia(runner, ffprobe, path.join(output, "compilation-videos", exported.filename));
   const validation = validateCompilationOutput(media, source.duration, 0.5);
   assert.equal(media.streams.find((stream) => stream.codecType === "video").pixelFormat, "yuv420p");

@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import { Writable } from "node:stream";
 import { COMPILATION_VIDEOS_DIRECTORY } from "./compilation-video.js";
 import { probeMedia, SpawnProcessRunner } from "./video.js";
+import { hasOneThematicOpening, OPENING_REQUIRED } from "./thematic-branding.js";
 
 const RECORDS_FILENAME = "youtube-upload-records.enc";
 const CHUNK_SIZE = 8 * 1024 * 1024;
@@ -26,6 +27,11 @@ export class YouTubeUploadStore {
     for (const record of this.records) {
       if (["Starting", "Uploading"].includes(record.status)) { record.status = record.sessionUrl ? "Interrupted" : "OutcomeUncertain"; record.message = record.sessionUrl ? "Upload was interrupted. Explicitly resume the saved session after verifying the source and channel." : "The application stopped while creating an upload session. The outcome is uncertain; do not start another upload without manual reconciliation."; changed = true; }
       else if (record.status === "Finalizing") { record.status = "OutcomeUncertain"; record.message = "The application stopped while YouTube completion was uncertain. Reconcile this record before any new upload."; changed = true; }
+      if (["Pending", "Applying"].includes(record.thumbnailStatus) && record.status === "Completed") {
+        record.thumbnailStatus = "Failed";
+        record.thumbnailMessage = "Thumbnail application was interrupted. Check the private video in Studio before explicitly retrying.";
+        changed = true;
+      }
     }
     if (changed) await this.#persist();
     return this.list();
@@ -50,12 +56,18 @@ export class YouTubeUploadService {
     this.runner = dependencies.runner ?? new SpawnProcessRunner(); this.ffprobe = dependencies.ffprobe ?? "ffprobe";
     this.probe = dependencies.probe ?? ((filePath) => probeMedia(this.runner, this.ffprobe, filePath));
     this.transport = dependencies.transport ?? new YouTubeResumableTransport(); this.chunkSize = dependencies.chunkSize ?? CHUNK_SIZE;
+    this.thumbnails = dependencies.thumbnails;
+    this.thumbnailJobs = new Set();
+    this.thumbnailPersistenceWarnings = new Map();
     this.randomUUID = dependencies.randomUUID ?? crypto.randomUUID; this.now = dependencies.now ?? (() => new Date()); this.sleep = dependencies.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.fs = { mkdir: dependencies.mkdir ?? mkdir, open: dependencies.open ?? open, readdir: dependencies.readdir ?? readdir, realpath: dependencies.realpath ?? realpath, stat: dependencies.stat ?? stat };
     this.activeId = undefined; this.runningPromise = undefined; this.safetyBlock = undefined; this.admissionQueue = Promise.resolve();
   }
   async initialize() { await this.fs.mkdir(this.sourceDirectory, { recursive: true }); await this.store.initialize(); return this.list(); }
-  list() { return this.store.list().map(publicRecord); }
+  list() { return this.store.list().map((record) => {
+    const warning = this.thumbnailPersistenceWarnings.get(record.id);
+    return publicRecord(warning ? { ...record, thumbnailStatus: "NeedsReview", thumbnailMessage: warning } : record);
+  }); }
   status() { return { active: Boolean(this.activeId), activeId: this.activeId, blocked: Boolean(this.safetyBlock), message: this.safetyBlock }; }
   async listSources() {
     const items = [];
@@ -66,14 +78,19 @@ export class YouTubeUploadService {
     return items.sort((a, b) => a.filename.localeCompare(b.filename));
   }
   async describeSource(filename) { const source = await this.#inspectSource(filename); return { filename, size: source.size, duration: source.duration, fingerprint: source.fingerprint }; }
+  async thumbnailSource(filename) {
+    const source = await this.#inspectSource(filename);
+    return { filename, path: source.path, fingerprint: source.fingerprint, duration: source.videoDuration };
+  }
   async plan(input) {
     if (this.safetyBlock) throw new UploadConflictError(this.safetyBlock);
     const metadata = validateMetadata(input); const source = await this.#inspectSource(input.filename);
+    const thumbnail = this.thumbnails ? await this.thumbnails.current({ filename: input.filename, fingerprint: source.fingerprint }) : undefined;
     const context = await this.youtubeConnection.getVerifiedUploadContext();
     if (this.store.list().some((record) => record.status === "OutcomeUncertain")) throw new UploadConflictError("An earlier upload has an uncertain outcome. Reconcile it manually before creating any new YouTube upload session.");
-    const duplicate = this.store.list().find((record) => record.sourceFingerprint === source.fingerprint && record.channelId === context.channel.id && record.status !== "SessionExpired");
+    const duplicate = this.store.list().find((record) => record.sourceFingerprint === source.fingerprint && record.channelId === context.channel.id && !["SessionExpired", "PlanChanged"].includes(record.status));
     if (duplicate) throw new UploadConflictError(`This source already has upload record ${duplicate.id} for the verified channel. A separate duplicate-upload workflow is required.`);
-    const plan = { source: { filename: input.filename, size: source.size, duration: source.duration, fingerprint: source.fingerprint }, title: metadata.title, description: metadata.description, tags: metadata.tags, visibility: "private", containsSyntheticMedia: true, disclosureReason: "Google Lyria-generated music is the main focus of this video.", channel: context.channel };
+    const plan = { source: { filename: input.filename, size: source.size, duration: source.duration, fingerprint: source.fingerprint }, thumbnail, title: metadata.title, description: metadata.description, tags: metadata.tags, visibility: "private", containsSyntheticMedia: true, disclosureReason: "Google Lyria-generated music is the main focus of this video.", channel: context.channel };
     return { ...plan, snapshot: approvalSnapshot(plan) };
   }
   async start(input) {
@@ -83,7 +100,7 @@ export class YouTubeUploadService {
       if (plan.snapshot !== input.snapshot) throw new UploadConflictError("The upload plan, source file, or verified channel changed. Review and approve a new plan.");
       const now = this.now().toISOString();
       const sourceDetails = await this.fs.stat(this.#sourcePath(plan.source.filename));
-      const record = await this.store.create({ id: this.randomUUID(), sourceFilename: plan.source.filename, sourceFingerprint: plan.source.fingerprint, sourceSize: plan.source.size, sourceMtimeMs: sourceDetails.mtimeMs, sourceDuration: plan.source.duration, title: plan.title, description: plan.description, tags: plan.tags, visibility: "private", containsSyntheticMedia: true, disclosureStatus: "Pending", channelId: plan.channel.id, channelName: plan.channel.name, status: "Starting", uploadedBytes: 0, sessionUrl: undefined, youtubeVideoId: undefined, youtubeVideoUrl: undefined, createdAt: now, updatedAt: now, message: "Creating a private resumable YouTube upload session with the synthetic-media disclosure enabled." });
+      const record = await this.store.create({ id: this.randomUUID(), sourceFilename: plan.source.filename, sourceFingerprint: plan.source.fingerprint, sourceSize: plan.source.size, sourceMtimeMs: sourceDetails.mtimeMs, sourceDuration: plan.source.duration, title: plan.title, description: plan.description, tags: plan.tags, thumbnail: plan.thumbnail, thumbnailStatus: plan.thumbnail ? "Pending" : "NotAttempted", visibility: "private", containsSyntheticMedia: true, disclosureStatus: "Pending", channelId: plan.channel.id, channelName: plan.channel.name, status: "Starting", uploadedBytes: 0, sessionUrl: undefined, youtubeVideoId: undefined, youtubeVideoUrl: undefined, createdAt: now, updatedAt: now, message: "Creating a private resumable YouTube upload session with the synthetic-media disclosure enabled." });
       this.#launch(record.id, false);
       return publicRecord(record);
     });
@@ -104,13 +121,56 @@ export class YouTubeUploadService {
     if (record.status !== "Completed" || !record.youtubeVideoId) throw new UploadConflictError("AI disclosure can be confirmed only for a completed private upload.");
     return publicRecord(await this.store.update(id, { disclosureStatus: "ManuallyConfirmed", disclosureConfirmedAt: this.now().toISOString(), readyForPublicRelease: true, message: "The user confirmed reviewing the altered/synthetic-content declaration in YouTube Studio.", updatedAt: this.now().toISOString() }));
   }
+  async retryThumbnail(id) {
+    const record = this.store.get(id);
+    if (this.thumbnailPersistenceWarnings.has(id)) throw new UploadConflictError(this.thumbnailPersistenceWarnings.get(id));
+    if (record.thumbnailStatus === "Succeeded") throw new UploadConflictError("The approved thumbnail is already applied.");
+    if (this.activeId === id || record.thumbnailStatus === "Applying") throw new UploadConflictError("Thumbnail application is still running or needs restart review.");
+    return this.#applyThumbnail(id, true);
+  }
+
+  async #applyThumbnail(id, explicit) {
+    const record = this.store.get(id);
+    if (!this.thumbnails || record.status !== "Completed" || record.visibility !== "private" ||
+        !/^[\w-]{1,64}$/.test(record.youtubeVideoId ?? "")) {
+      throw new UploadConflictError("A completed private upload with a valid YouTube video ID is required.");
+    }
+    if (this.thumbnailJobs.has(id)) throw new UploadConflictError("Thumbnail application is already in progress.");
+    this.thumbnailJobs.add(id);
+    try {
+      let thumbnail = record.thumbnail;
+      let message;
+      try {
+        const source = await this.thumbnailSource(record.sourceFilename);
+        if (source.fingerprint !== record.sourceFingerprint) throw new UploadConflictError("The local MP4 no longer matches the uploaded video.");
+        if (!thumbnail && explicit) thumbnail = await this.thumbnails.current(source);
+        if (!thumbnail) throw new UploadConflictError("Generate a valid local thumbnail for this video before retrying.");
+        const { body } = await this.thumbnails.readApproved(source, thumbnail);
+        const context = await this.youtubeConnection.getVerifiedUploadContext();
+        if (context.channel.id !== record.channelId) throw new UploadConflictError("Reconnect the YouTube channel that owns this saved video.");
+        const token = await context.getAccessToken();
+        await this.store.update(id, { thumbnail, thumbnailStatus: "Applying", thumbnailMessage: "Applying the approved thumbnail to the saved video." });
+        await this.transport.setThumbnail({ token, videoId: record.youtubeVideoId, body });
+      } catch (error) {
+        message = thumbnailFailure(error);
+      }
+      try {
+        return publicRecord(await this.store.update(id, { thumbnail, thumbnailStatus: message ? "Failed" : "Succeeded",
+          thumbnailMessage: message ?? "Thumbnail applied to the saved private upload.", thumbnailUpdatedAt: this.now().toISOString() }));
+      } catch {
+        const warning = "The video upload succeeded, but the thumbnail result could not be saved. Check YouTube Studio and restart before retrying.";
+        this.thumbnailPersistenceWarnings.set(id, warning);
+        throw new UploadConflictError(warning);
+      }
+    } finally { this.thumbnailJobs.delete(id); }
+  }
   waitForIdle() { return this.runningPromise ?? Promise.resolve(); }
   #admit(operation) { const result = this.admissionQueue.then(operation, operation); this.admissionQueue = result.then(() => undefined, () => undefined); return result; }
   #launch(id, resume) {
     this.activeId = id;
     this.runningPromise = this.#run(id, resume).catch(async (error) => {
       const current = this.store.get(id);
-      if (!["SessionExpired", "OutcomeUncertain"].includes(current.status)) {
+      if (!["Completed", "SessionExpired", "OutcomeUncertain"].includes(current.status)) {
         try { await this.store.update(id, { status: error instanceof UploadOutcomeUncertainError ? "OutcomeUncertain" : "Failed", message: error.message, updatedAt: this.now().toISOString() }); }
         catch {
           this.safetyBlock = "YouTube upload state could not be persisted after a failure. All further uploads are blocked for this server session. Restart only after reviewing the encrypted upload records and YouTube Studio; manual investigation is required.";
@@ -123,7 +183,16 @@ export class YouTubeUploadService {
     if (context.channel.id !== record.channelId) throw new UploadConflictError("The verified YouTube channel changed after approval. Upload stopped.");
     if (!resume) {
       let session;
-      try { session = await this.transport.createSession({ token: await context.getAccessToken(), size: record.sourceSize, metadata: { snippet: { title: record.title, description: record.description, tags: record.tags, categoryId: "10" }, status: { privacyStatus: "private", containsSyntheticMedia: true } } }); }
+      const token = await context.getAccessToken();
+      if (this.thumbnails) {
+        const latest = await this.thumbnails.current({ filename: record.sourceFilename, fingerprint: record.sourceFingerprint });
+        if (latest?.id !== record.thumbnail?.id || latest?.fingerprint !== record.thumbnail?.fingerprint) {
+          // This record has no session and should not block a newly reviewed upload.
+          await this.store.update(id, { status: "PlanChanged", thumbnailStatus: "NotAttempted", message: "The thumbnail changed before session creation. Review the new upload plan. No video was sent." });
+          return;
+        }
+      }
+      try { session = await this.transport.createSession({ token, size: record.sourceSize, metadata: { snippet: { title: record.title, description: record.description, tags: record.tags, categoryId: "10" }, status: { privacyStatus: "private", containsSyntheticMedia: true } } }); }
       catch { throw new UploadOutcomeUncertainError("The resumable session response was lost or failed. No replacement session was created; manual reconciliation is required."); }
       if (!session?.sessionUrl) throw new UploadOutcomeUncertainError("YouTube did not return a resumable session URL. No replacement session was created.");
       try { record = await this.store.update(id, { sessionUrl: session.sessionUrl, status: "Uploading", message: "Private upload session created.", updatedAt: this.now().toISOString() }); }
@@ -186,6 +255,10 @@ export class YouTubeUploadService {
     const disclosureMessage = disclosureStatus === "Verified" ? "YouTube returned containsSyntheticMedia: true." : disclosureStatus === "Mismatch" ? "YouTube returned containsSyntheticMedia: false despite the submitted declaration. Manual investigation is required before public release." : "The disclosure was submitted, but the completion response did not return its value. Verify it in YouTube Studio before public release.";
     try { await this.store.update(id, { status: "Completed", uploadedBytes: this.store.get(id).sourceSize, youtubeVideoId: data.id, youtubeVideoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(data.id)}`, youtubeStudioUrl: `https://studio.youtube.com/video/${encodeURIComponent(data.id)}/edit`, sessionUrl: undefined, disclosureStatus, readyForPublicRelease: disclosureStatus === "Verified", message: `Private upload completed. ${disclosureMessage}`, completedAt: this.now().toISOString(), updatedAt: this.now().toISOString() }); }
     catch { throw new UploadOutcomeUncertainError(`YouTube returned completed video ID ${data.id}, but local completion could not be persisted. Do not upload again; inspect this video in YouTube Studio.`); }
+    if (this.store.get(id).thumbnail) {
+      try { await this.#applyThumbnail(id, false); }
+      catch { /* The completed upload is durable. Pending thumbnail state is reconciled on restart. */ }
+    }
   }
   async #inspectSource(filename) {
     const filePath = this.#sourcePath(filename); const details = await assertFile(this.fs.stat, filePath);
@@ -194,7 +267,7 @@ export class YouTubeUploadService {
     const media = await this.probe(filePath);
     const video = media.streams?.find((item) => item.codecType === "video"); const audio = media.streams?.find((item) => item.codecType === "audio"); const duration = media.duration ?? video?.duration;
     if (!video || !audio || !Number.isFinite(duration) || duration <= 0) throw new UploadSourceError("The selected compilation MP4 is not valid completed video media.");
-    return { path: filePath, size: details.size, mtimeMs: details.mtimeMs, duration, fingerprint: await hashFile(filePath) };
+    return { path: realFilePath, size: details.size, mtimeMs: details.mtimeMs, duration, videoDuration: video.duration ?? duration, fingerprint: await hashFile(realFilePath) };
   }
   async #assertRecordSource(record) { const source = await this.#inspectSource(record.sourceFilename); if (source.size !== record.sourceSize || source.fingerprint !== record.sourceFingerprint) throw new UploadSourceError("The source MP4 changed after approval. Upload stopped without creating a replacement session."); return source; }
   async #assertSourceUnchanged(record) { const details = await assertFile(this.fs.stat, this.#sourcePath(record.sourceFilename)); if (details.size !== record.sourceSize || details.mtimeMs !== record.sourceMtimeMs) throw new UploadSourceError("The source MP4 changed during upload. Upload stopped without creating a replacement session."); }
@@ -215,16 +288,41 @@ export class YouTubeResumableTransport {
     const response = await this.fetch(sessionUrl, { method: "PUT", headers: { Authorization: `Bearer ${token}`, "Content-Length": "0", "Content-Range": `bytes */${total}` }, signal: AbortSignal.timeout(120_000) });
     return parseResponse(response);
   }
+  async setThumbnail({ token, videoId, body }) {
+    const url = new URL("https://www.googleapis.com/upload/youtube/v3/thumbnails/set");
+    url.search = new URLSearchParams({ uploadType: "media", videoId });
+    const response = await this.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`,
+      "Content-Type": "image/jpeg", "Content-Length": String(body.length) }, body, signal: AbortSignal.timeout(30_000), redirect: "error" });
+    if (response.ok) return;
+    const result = await response.json().catch(() => undefined);
+    const reason = result?.error?.errors?.[0]?.reason;
+    let message = `YouTube rejected the thumbnail (HTTP ${response.status}). Review the private video in YouTube Studio.`;
+    if (response.status === 429 || ["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "uploadRateLimitExceeded"].includes(reason)) message = "YouTube thumbnail quota or rate limit reached. Wait before explicitly retrying.";
+    else if (response.status === 401 || reason === "insufficientPermissions") message = "YouTube authorization expired or lacks thumbnail permission. Reconnect the saved channel before retrying.";
+    else if (response.status === 403) message = "YouTube refused custom thumbnails for this video or channel. Check channel feature eligibility and authorization before retrying.";
+    throw new UploadConflictError(message);
+  }
 }
 
 async function parseResponse(response) { const data = [200, 201].includes(response.status) ? await response.json().catch(() => undefined) : undefined; return { status: response.status, completed: [200, 201].includes(response.status), range: response.headers.get("range"), data }; }
 function rangeOffset(range) { if (!range) return 0; const match = /(?:bytes=)?0-(\d+)/.exec(range); if (!match) throw new UploadOutcomeUncertainError("YouTube returned an invalid resumable Range header."); return Number(match[1]) + 1; }
-function validateMetadata(input) { const title = String(input?.title ?? "").trim(); const description = String(input?.description ?? "").trim(); if (!title || title.length > 100) throw new UploadValidationError("Video title must contain 1–100 characters."); if (description.length > 5000) throw new UploadValidationError("Description must not exceed 5,000 characters."); const tags = Array.isArray(input?.tags) ? input.tags : String(input?.tags ?? "").split(","); const normalized = tags.map((tag) => String(tag).trim()).filter(Boolean); if (normalized.join(",").length > 500) throw new UploadValidationError("Combined tags must not exceed 500 characters."); return { title, description, tags: [...new Set(normalized)] }; }
+function validateMetadata(input) { const title = String(input?.title ?? "").trim(); const description = String(input?.description ?? "").trim(); if (!title || title.length > 100) throw new UploadValidationError("Video title must contain 1–100 characters."); if (description.length > 5000) throw new UploadValidationError("Description must not exceed 5,000 characters."); if (!hasOneThematicOpening(description)) throw new UploadValidationError(OPENING_REQUIRED); const tags = Array.isArray(input?.tags) ? input.tags : String(input?.tags ?? "").split(","); const normalized = tags.map((tag) => String(tag).trim()).filter(Boolean); if (normalized.join(",").length > 500) throw new UploadValidationError("Combined tags must not exceed 500 characters."); return { title, description, tags: [...new Set(normalized)] }; }
+function thumbnailFailure(error) {
+  if ([400, 404, 409, 503].includes(error?.statusCode)) return error.message;
+  if (error?.statusCode === 401) return "YouTube authorization expired. Reconnect the saved channel before retrying.";
+  return "Thumbnail application could not be confirmed. Check YouTube Studio and retry explicitly if needed.";
+}
 function approvalSnapshot(plan) { return crypto.createHash("sha256").update(JSON.stringify(plan)).digest("hex"); }
 function safeFilename(filename) { return typeof filename === "string" && filename.length <= 180 && path.basename(filename) === filename && path.extname(filename).toLowerCase() === ".mp4" && !filename.startsWith(".") && !/[<>:"/\\|?*\x00-\x1f]/.test(filename); }
 async function assertFile(statFn, filePath) { try { const details = await statFn(filePath); if (!details.isFile?.() || details.size <= 0) throw new Error(); return details; } catch { throw new UploadSourceError("The selected compilation MP4 is missing or invalid."); } }
 async function hashFile(filePath) { const hash = crypto.createHash("sha256"); await pipeline(createReadStream(filePath), new Writable({ write(chunk, _encoding, callback) { hash.update(chunk); callback(); } })); return hash.digest("hex"); }
-function publicRecord(record) { const { sessionUrl, description, ...safe } = structuredClone(record); return { ...safe, canResume: Boolean(sessionUrl) && ["Interrupted", "Failed", "OutcomeUncertain"].includes(record.status), descriptionLength: description?.length ?? 0, progressPercent: record.sourceSize ? Math.min(100, (record.uploadedBytes / record.sourceSize) * 100) : 0 }; }
+function publicRecord(record) {
+  const { sessionUrl, description, ...safe } = structuredClone(record);
+  if (safe.thumbnailStatus === "Pending" && !["Starting", "Uploading", "Finalizing", "Completed"].includes(safe.status)) {
+    safe.thumbnailStatus = "NotAttempted";
+  }
+  return { ...safe, canResume: Boolean(sessionUrl) && ["Interrupted", "Failed", "OutcomeUncertain"].includes(record.status), descriptionLength: description?.length ?? 0, progressPercent: record.sourceSize ? Math.min(100, (record.uploadedBytes / record.sourceSize) * 100) : 0 };
+}
 function encryptJson(value, secret, randomBytes) { const salt = randomBytes(16); const iv = randomBytes(12); const key = crypto.scryptSync(secret, salt, 32); const cipher = crypto.createCipheriv("aes-256-gcm", key, iv); const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]); return `${JSON.stringify({ version: 1, salt: salt.toString("base64"), iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") }, null, 2)}\n`; }
 function decryptJson(envelopeText, secret) { const envelope = JSON.parse(envelopeText); const key = crypto.scryptSync(secret, Buffer.from(envelope.salt, "base64"), 32); const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(envelope.iv, "base64")); decipher.setAuthTag(Buffer.from(envelope.tag, "base64")); return JSON.parse(Buffer.concat([decipher.update(Buffer.from(envelope.data, "base64")), decipher.final()]).toString("utf8")); }
 

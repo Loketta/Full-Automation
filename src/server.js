@@ -11,6 +11,7 @@ import { VideoAssemblyService } from "./video.js";
 import { MixAssemblyService, MixStore } from "./mixes.js";
 import { ProjectPlanService } from "./project-plans.js";
 import { CompilationVideoService } from "./compilation-video.js";
+import { ThumbnailService } from "./thumbnails.js";
 import { YouTubeConnectionService } from "./youtube.js";
 import { YouTubeUploadService, YouTubeUploadStore } from "./youtube-uploads.js";
 import { YouTubeMetadataService, YouTubeMetadataStore } from "./youtube-metadata.js";
@@ -45,7 +46,12 @@ try {
   });
   const mixStatus = await mixService.initialize();
   if (!mixStatus.available) console.warn(mixStatus.error);
+  const thumbnails = new ThumbnailService(outputDirectory, {
+    ffmpeg: process.env.FFMPEG_PATH || "ffmpeg", ffprobe: process.env.FFPROBE_PATH || "ffprobe",
+  });
+  await thumbnails.initialize();
   const compilationVideoService = new CompilationVideoService(outputDirectory, {
+    thumbnails,
     maxUploadBytes: process.env.VISUAL_ASSET_UPLOAD_MAX_BYTES,
     ffmpeg: process.env.FFMPEG_PATH || "ffmpeg",
     ffprobe: process.env.FFPROBE_PATH || "ffprobe",
@@ -62,7 +68,7 @@ try {
   });
   await youtubeService.initialize();
   const youtubeUploadStore = new YouTubeUploadStore(outputDirectory, process.env.YOUTUBE_OAUTH_CLIENT_SECRET);
-  const youtubeUploadService = new YouTubeUploadService(outputDirectory, youtubeService, youtubeUploadStore, { ffprobe: process.env.FFPROBE_PATH || "ffprobe" });
+  const youtubeUploadService = new YouTubeUploadService(outputDirectory, youtubeService, youtubeUploadStore, { thumbnails, ffprobe: process.env.FFPROBE_PATH || "ffprobe" });
   await youtubeUploadService.initialize();
   const youtubeMetadataStore = new YouTubeMetadataStore(outputDirectory);
   const youtubeMetadataService = new YouTubeMetadataService({ connection: youtubeService, store: youtubeMetadataStore, projects, library, mixStore, mixService, uploadService: youtubeUploadService, compilationVideoService, bundledAnalysisPath: path.join(projectRoot, "channel-analysis", "beyond-the-blackwall-analysis.json") });
@@ -77,6 +83,7 @@ try {
     mixStore,
     mixService,
     compilationVideoService,
+    thumbnails,
     youtubeService,
     youtubeUploadService,
     youtubeMetadataService,

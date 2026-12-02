@@ -83,6 +83,15 @@ const youtubeConnect = document.querySelector("#youtube-connect");
 const youtubeDisconnect = document.querySelector("#youtube-disconnect");
 const youtubeStatus = document.querySelector("#youtube-status");
 const youtubeUploadSource = document.querySelector("#youtube-upload-source");
+const thumbnailTools = document.querySelector("#thumbnail-tools");
+const thumbnailCurrent = document.querySelector("#thumbnail-current");
+const thumbnailStatus = document.querySelector("#thumbnail-status");
+const thumbnailAutomatic = document.querySelector("#thumbnail-automatic");
+const thumbnailTime = document.querySelector("#thumbnail-time");
+const thumbnailPreview = document.querySelector("#thumbnail-preview");
+const thumbnailCandidate = document.querySelector("#thumbnail-candidate");
+const thumbnailDrop = document.querySelector("#thumbnail-drop");
+const thumbnailFile = document.querySelector("#thumbnail-file");
 const youtubeUploadTitle = document.querySelector("#youtube-upload-title");
 const youtubeUploadDescription = document.querySelector("#youtube-upload-description");
 const youtubeUploadTags = document.querySelector("#youtube-upload-tags");
@@ -148,6 +157,7 @@ let approvedMasterRecovery;
 let approvedVideoRecovery;
 let youtubeAuthPoll;
 let approvedYouTubeUploadPlan;
+let thumbnailRevision = 0;
 let youtubeUploadPoll;
 let generatedYouTubeMetadata;
 let metadataSelectionRevision = 0;
@@ -284,6 +294,30 @@ youtubeMetadataSwitch.addEventListener("click", () => {
   }
 });
 for (const input of [youtubeUploadSource, youtubeUploadTitle, youtubeUploadDescription, youtubeUploadTags]) input.addEventListener("input", () => { approvedYouTubeUploadPlan = undefined; youtubeUploadPlanDetails.replaceChildren(); });
+youtubeUploadSource.addEventListener("input", loadSelectedThumbnail);
+thumbnailAutomatic.addEventListener("click", () => runThumbnailAction("automatic"));
+thumbnailPreview.addEventListener("click", () => {
+  if (!thumbnailTime.value || !thumbnailTime.validity.valid) {
+    thumbnailStatus.textContent = "Enter a frame timestamp within the completed video.";
+    return;
+  }
+  runThumbnailAction("preview", { timestamp: thumbnailTime.valueAsNumber });
+});
+thumbnailFile.addEventListener("change", () => importThumbnailImage(thumbnailFile.files));
+thumbnailDrop.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = thumbnailFile.disabled ? "none" : "copy";
+  thumbnailDrop.classList.toggle("is-dragging", !thumbnailFile.disabled);
+});
+thumbnailDrop.addEventListener("dragleave", (event) => {
+  if (!thumbnailDrop.contains(event.relatedTarget)) thumbnailDrop.classList.remove("is-dragging");
+});
+thumbnailDrop.addEventListener("drop", (event) => {
+  event.preventDefault();
+  thumbnailDrop.classList.remove("is-dragging");
+  importThumbnailImage(event.dataTransfer.files);
+});
 window.addEventListener("message", (event) => {
   if (event.origin === window.location.origin && event.data?.type === "youtube-oauth-complete") {
     clearInterval(youtubeAuthPoll); youtubeAuthPoll = undefined; loadYouTubeConnection();
@@ -1519,7 +1553,21 @@ async function renderCompilationVideo(event) {
     compilationPlanDetails.append(link);
     approvedCompilationPlan = undefined;
     compilationStatus.textContent = "Compilation video validated and published locally.";
+    if (data.video.thumbnailWarning) compilationStatus.textContent += ` ${data.video.thumbnailWarning}`;
+    if (data.video.thumbnail) compilationPlanDetails.append(makeThumbnailPreview(data.video.thumbnail));
     await syncRenderedCompilation(data.video.filename);
+    if (data.video.thumbnail || data.video.thumbnailWarning) {
+      const manage = document.createElement("button");
+      manage.type = "button";
+      manage.className = "secondary";
+      manage.textContent = "Manage thumbnail";
+      manage.addEventListener("click", () => {
+        youtubeUploadSource.value = data.video.filename;
+        youtubeUploadSource.dispatchEvent(new Event("input"));
+        thumbnailTools.scrollIntoView({ block: "nearest" });
+      });
+      compilationPlanDetails.append(manage);
+    }
   } catch (error) { compilationStatus.textContent = error.message; renderButton.disabled = false; }
 }
 
@@ -1607,6 +1655,7 @@ async function loadYouTubeUploads() {
     if (selected !== youtubeUploadSource.value) {
       approvedYouTubeUploadPlan = undefined;
       youtubeUploadPlanDetails.replaceChildren();
+      loadSelectedThumbnail();
     }
     renderYouTubeUploadRecords(data.records);
     youtubeUploadStatus.textContent = data.status.blocked ? data.status.message : data.status.active ? "A private YouTube upload is active. Progress updates automatically." : `${data.sources.length} completed compilation(s) available. No upload starts without plan review and confirmation.`;
@@ -1614,6 +1663,92 @@ async function loadYouTubeUploads() {
     if (data.status.active) youtubeUploadPoll = setInterval(loadYouTubeUploads, 1500);
     return true;
   } catch (error) { youtubeUploadStatus.textContent = error.message; return false; }
+}
+
+function makeThumbnailPreview(thumbnail) {
+  const container = document.createElement("div");
+  const image = document.createElement("img");
+  image.className = "thumbnail-preview";
+  image.src = thumbnail.previewUrl;
+  image.alt = `Thumbnail for ${thumbnail.videoFilename}`;
+  const caption = document.createElement("p");
+  caption.className = "track-meta";
+  const source = { automatic: "Automatic extraction", frame: "Selected video frame", custom: "Custom image" }[thumbnail.method];
+  const time = thumbnail.timestamp === undefined ? "" : ` · ${thumbnail.timestamp.toFixed(2)} s`;
+  caption.textContent = `${thumbnail.videoFilename} · ${source}${time} · ${thumbnail.width} × ${thumbnail.height} · ${formatUploadBytes(thumbnail.size)} · Validated JPEG`;
+  container.append(image, caption);
+  return container;
+}
+
+function loadSelectedThumbnail() {
+  thumbnailRevision++;
+  thumbnailTools.hidden = !youtubeUploadSource.value;
+  thumbnailCurrent.replaceChildren();
+  delete thumbnailCurrent.dataset.id;
+  thumbnailCandidate.replaceChildren();
+  thumbnailTime.value = "";
+  thumbnailStatus.textContent = "";
+  thumbnailAutomatic.textContent = "Generate automatic thumbnail";
+  if (!thumbnailTools.hidden) return runThumbnailAction("ensure");
+}
+
+function importThumbnailImage(files) {
+  if (thumbnailFile.disabled) return;
+  const [file] = files;
+  thumbnailFile.value = "";
+  if (files.length !== 1 || !file.size || file.size >= 2_000_000) {
+    thumbnailStatus.textContent = "Choose one JPEG or PNG smaller than 2 MB.";
+    return;
+  }
+  return runThumbnailAction("custom", { file });
+}
+
+async function runThumbnailAction(action, { timestamp, id, file } = {}) {
+  const filename = youtubeUploadSource.value;
+  if (!filename) return;
+  const revision = ++thumbnailRevision;
+  const controls = [thumbnailAutomatic, thumbnailPreview, thumbnailFile];
+  for (const control of controls) control.disabled = true;
+  thumbnailStatus.textContent = action === "ensure" ? "Checking for a thumbnail or extracting a default…" : "Processing thumbnail locally…";
+  try {
+    const request = file ? {
+      url: `/api/thumbnails/custom?filename=${encodeURIComponent(filename)}`,
+      headers: { "Content-Type": "application/octet-stream" }, body: file,
+    } : {
+      url: "/api/thumbnails", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename, action, timestamp, id }),
+    };
+    const { thumbnail, videoDuration } = await apiJson(request.url, { method: "POST", headers: request.headers, body: request.body });
+    if (revision !== thumbnailRevision) return;
+    thumbnailTime.max = videoDuration;
+    if (action === "preview") {
+      const use = document.createElement("button");
+      use.type = "button";
+      use.className = "secondary";
+      use.textContent = "Use this frame";
+      use.addEventListener("click", () => runThumbnailAction("activate", { id: thumbnail.id }));
+      thumbnailCandidate.replaceChildren(makeThumbnailPreview(thumbnail), use);
+      thumbnailStatus.textContent = "Frame preview ready.";
+    } else {
+      const changed = thumbnailCurrent.dataset.id !== thumbnail.id;
+      thumbnailCurrent.dataset.id = thumbnail.id;
+      thumbnailCurrent.replaceChildren(makeThumbnailPreview(thumbnail));
+      thumbnailCandidate.replaceChildren();
+      thumbnailAutomatic.textContent = "Restore automatic thumbnail";
+      if (changed && approvedYouTubeUploadPlan?.thumbnail?.id !== thumbnail.id) {
+        approvedYouTubeUploadPlan = undefined;
+        youtubeUploadPlanDetails.replaceChildren();
+      }
+      thumbnailStatus.textContent = "Thumbnail ready.";
+    }
+  } catch (error) {
+    if (revision === thumbnailRevision) {
+      thumbnailStatus.textContent = error.message;
+      if (action === "ensure") thumbnailAutomatic.textContent = "Retry thumbnail generation";
+    }
+  } finally {
+    if (revision === thumbnailRevision) for (const control of controls) control.disabled = false;
+  }
 }
 
 async function refreshYouTubeMetadataAssets() {
@@ -1965,6 +2100,7 @@ async function useYouTubeMetadata() {
     if (generatedYouTubeMetadata !== metadata || draft !== JSON.stringify(metadataDraftValues()) || youtubeMetadataUse.disabled) return;
   }
   youtubeUploadSource.value = metadata.source.filename;
+  loadSelectedThumbnail();
   youtubeUploadTitle.value = youtubeMetadataTitle.value;
   youtubeUploadDescription.value = youtubeMetadataDescription.value;
   youtubeUploadTags.value = youtubeMetadataTags.value;
@@ -1986,11 +2122,31 @@ function renderYouTubeUploadRecords(records) {
     const message = document.createElement("p"); message.className = "track-meta"; message.textContent = record.message ?? "";
     const disclosure = document.createElement("p"); disclosure.className = record.disclosureStatus === "Verified" ? "track-meta" : "warning"; disclosure.textContent = `YouTube altered/synthetic disclosure: ${record.disclosureStatus ?? "not yet submitted"}.${record.readyForPublicRelease ? " Verified in the API response." : " Do not treat this video as ready for public release until the declaration is verified in YouTube Studio."}`;
     card.append(heading, statusLine, channel, disclosure, progress, bytes, message);
+    const thumbnailLine = document.createElement("p");
+    thumbnailLine.className = record.thumbnailStatus === "Failed" ? "warning" : "track-meta";
+    const thumbnailState = { Pending: "pending", Applying: "applying", Succeeded: "applied", Failed: "failed", NeedsReview: "manual review required" }[record.thumbnailStatus] ?? "not attempted";
+    thumbnailLine.textContent = `Thumbnail: ${thumbnailState}.${record.thumbnailMessage ? ` ${record.thumbnailMessage}` : ""}`;
+    card.append(thumbnailLine);
     if (record.youtubeVideoId) {
       const id = document.createElement("p"); id.textContent = `YouTube video ID: ${record.youtubeVideoId}`;
       const link = document.createElement("a"); link.className = "text-link"; link.href = record.youtubeVideoUrl; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = "Open private video on YouTube";
       const studio = document.createElement("a"); studio.className = "text-link"; studio.href = record.youtubeStudioUrl || `https://studio.youtube.com/video/${encodeURIComponent(record.youtubeVideoId)}/edit`; studio.target = "_blank"; studio.rel = "noopener noreferrer"; studio.textContent = "Verify AI disclosure in YouTube Studio";
       card.append(id, link, document.createTextNode(" · "), studio);
+      if (record.status === "Completed" && !["Succeeded", "Applying", "Pending", "NeedsReview"].includes(record.thumbnailStatus)) {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "secondary compact";
+        retry.textContent = "Retry thumbnail upload";
+        retry.addEventListener("click", async () => {
+          const selected = record.thumbnail ? "the thumbnail saved with this upload" : "the current local thumbnail for this video";
+          if (!window.confirm(`Apply ${selected} to private video ${record.youtubeVideoId}? Only the thumbnail will be sent.`)) return;
+          retry.disabled = true;
+          youtubeUploadStatus.textContent = "Applying the thumbnail to the saved private video…";
+          try { await apiJson(`/api/youtube/uploads/${encodeURIComponent(record.id)}/thumbnail`, { method: "POST" }); await loadYouTubeUploads(); }
+          catch (error) { youtubeUploadStatus.textContent = error.message; retry.disabled = false; }
+        });
+        card.append(retry);
+      }
       if (!record.readyForPublicRelease) {
         const confirmDisclosure = document.createElement("button"); confirmDisclosure.type = "button"; confirmDisclosure.className = "secondary compact"; confirmDisclosure.textContent = "Confirm Studio disclosure review";
         confirmDisclosure.addEventListener("click", async () => { if (!window.confirm("Confirm that you reviewed this exact private video in YouTube Studio and its altered/synthetic-content disclosure is set correctly?")) return; try { await apiJson(`/api/youtube/uploads/${encodeURIComponent(record.id)}/disclosure-confirmation`, { method: "POST" }); await loadYouTubeUploads(); } catch (error) { youtubeUploadStatus.textContent = error.message; } });
@@ -2006,26 +2162,48 @@ function renderYouTubeUploadRecords(records) {
 }
 
 async function reviewYouTubeUploadPlan() {
+  if (thumbnailFile.disabled && youtubeUploadSource.value) {
+    youtubeUploadStatus.textContent = "Wait for the local thumbnail check before reviewing the upload.";
+    return;
+  }
   approvedYouTubeUploadPlan = undefined; youtubeUploadPlanDetails.replaceChildren(); youtubeUploadPlanButton.disabled = true;
   youtubeUploadStatus.textContent = "Inspecting the source and verifying the connected channel…";
   try {
-    const data = await apiJson("/api/youtube/uploads/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filename: youtubeUploadSource.value, title: youtubeUploadTitle.value, description: youtubeUploadDescription.value, tags: youtubeUploadTags.value }) });
+    const input = () => JSON.stringify({ filename: youtubeUploadSource.value, title: youtubeUploadTitle.value, description: youtubeUploadDescription.value, tags: youtubeUploadTags.value });
+    const body = input();
+    const revision = thumbnailRevision;
+    const data = await apiJson("/api/youtube/uploads/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    if (revision !== thumbnailRevision || body !== input()) {
+      youtubeUploadStatus.textContent = "The upload fields or thumbnail changed. Review the plan again.";
+      return;
+    }
     approvedYouTubeUploadPlan = data.plan; const plan = data.plan;
     const summary = document.createElement("p"); summary.textContent = `PRIVATE upload · ${plan.source.filename} · ${formatUploadBytes(plan.source.size)} · ${formatUploadDuration(plan.source.duration)} · Destination: ${plan.channel.name}${plan.channel.handle ? ` (${plan.channel.handle})` : ""} · Channel ID: ${plan.channel.id} · Altered/synthetic content: YES (${plan.disclosureReason})`;
     const start = document.createElement("button"); start.type = "button"; start.textContent = "Upload privately to YouTube"; start.addEventListener("click", startYouTubeUpload);
     youtubeUploadPlanDetails.replaceChildren(summary, start); youtubeUploadStatus.textContent = "Review the exact destination and PRIVATE visibility, then explicitly confirm the upload.";
+    if (plan.thumbnail) youtubeUploadPlanDetails.insertBefore(makeThumbnailPreview(plan.thumbnail), start);
+    else {
+      const note = document.createElement("p");
+      note.textContent = "No local thumbnail is selected for this upload.";
+      youtubeUploadPlanDetails.insertBefore(note, start);
+    }
   } catch (error) { youtubeUploadStatus.textContent = error.message; }
   finally { youtubeUploadPlanButton.disabled = false; }
 }
 
 async function startYouTubeUpload(event) {
   const plan = approvedYouTubeUploadPlan;
+  if (thumbnailFile.disabled) {
+    youtubeUploadStatus.textContent = "Wait for the local thumbnail operation, then review the upload plan.";
+    return;
+  }
   if (!plan || !window.confirm(buildYouTubeUploadConfirmation(plan))) { youtubeUploadStatus.textContent = "Upload cancelled. No YouTube session was created."; return; }
-  event.currentTarget.disabled = true; youtubeUploadStatus.textContent = "Starting the explicitly approved PRIVATE resumable upload…";
+  const button = event.currentTarget;
+  button.disabled = true; youtubeUploadStatus.textContent = "Starting the explicitly approved PRIVATE resumable upload…";
   try {
     await apiJson("/api/youtube/uploads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filename: plan.source.filename, title: plan.title, description: plan.description, tags: plan.tags, snapshot: plan.snapshot }) });
     approvedYouTubeUploadPlan = undefined; youtubeUploadPlanDetails.replaceChildren(); await loadYouTubeUploads();
-  } catch (error) { youtubeUploadStatus.textContent = error.message; event.currentTarget.disabled = false; }
+  } catch (error) { youtubeUploadStatus.textContent = error.message; button.disabled = false; }
 }
 
 async function resumeYouTubeUpload(record) {
